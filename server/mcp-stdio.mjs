@@ -1043,6 +1043,7 @@ export function createMcpServer({
         const entry = state.entries.find(item => item.fingerprint === args.target_fingerprint) ?? null
         const releasedMessages = []
         const unresolvedMessages = []
+        const toClear = []
         if (args.allowed === true && args.release_held !== false) {
           const matching = heldList(pluginData, realm)
             .filter(row => row.actor_fingerprint === args.target_fingerprint)
@@ -1063,7 +1064,6 @@ export function createMcpServer({
               recoveryError = error?.message ?? 'body_read_failed'
             }
             if (typeof preview?.body === 'string') {
-              await heldClear(pluginData, realm, row.room_id, row.seq)
               releasedMessages.push({
                 room_id: row.room_id,
                 seq: row.seq,
@@ -1076,6 +1076,7 @@ export function createMcpServer({
                   ownFingerprint: readyClient.fingerprint,
                 }),
               })
+              toClear.push(row)
             } else {
               unresolvedMessages.push({
                 room_id: row.room_id,
@@ -1085,6 +1086,9 @@ export function createMcpServer({
                 error: recoveryError ?? 'held_body_unavailable',
               })
             }
+          }
+          for (const row of toClear) {
+            await heldClear(pluginData, realm, row.room_id, row.seq)
           }
         }
         return toolResult({
