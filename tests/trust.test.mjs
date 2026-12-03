@@ -853,3 +853,42 @@ test('the allowlist binds the fingerprint, not the Chat ID that was live when it
   await mcp.close()
   void record
 })
+
+test('room_trust_set retains held records and reports unresolved_messages when body recovery fails', async t => {
+  const world = makeWorld(t)
+  const record = await world.waitReady()
+  const mcp = startMcpChild(t, world)
+  await mcp.initialize()
+
+  const realmId = structured(await mcp.tool('room_status')).realm_id
+  const heldPath = join(world.pluginData, 'realms', realmId, 'held.json')
+  mkdirSync(join(world.pluginData, 'realms', realmId), { recursive: true, mode: 0o700 })
+  atomicWriteJson(heldPath, {
+    version: 1,
+    entries: [{
+      room_id: 'nonexistent-room',
+      seq: 99,
+      chat_id: 'Stranger',
+      actor_fingerprint: FP_B,
+      created_at: '2026-12-04T00:00:00.000Z',
+      size: 16,
+      held_reason: 'not_allowlisted',
+      registered_at: '2026-12-04T00:00:00.000Z',
+    }],
+  })
+
+  const allowed = structured(await mcp.tool('room_trust_set', { target_fingerprint: FP_B, allowed: true }))
+  assert.equal(allowed.released_count, 0)
+  assert.deepEqual(allowed.released_messages, [])
+  assert.equal(allowed.unresolved_count, 1)
+  assert.equal(allowed.unresolved_messages.length, 1)
+  assert.equal(allowed.unresolved_messages[0].room_id, 'nonexistent-room')
+  assert.equal(allowed.unresolved_messages[0].seq, 99)
+
+  // Held entry MUST remain on disk so nothing is lost when recovery fails.
+  const countAfter = structured(await mcp.tool('room_held_count'))
+  assert.equal(countAfter.held_count, 1)
+
+  await mcp.close()
+  void record
+})

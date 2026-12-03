@@ -759,27 +759,31 @@ export function createMcpServer({
         return toolResult(await readyClient.presence({ includeOffline: args.include_offline ?? false, signal }))
       }
       const trustOutboundPeer = async (peerFingerprint, label) => {
-        if (typeof peerFingerprint !== 'string' || peerFingerprint === readyClient.fingerprint) return
+        if (typeof peerFingerprint !== 'string' || peerFingerprint === readyClient.fingerprint) return null
         try {
           const realm = await realmIdOf()
           setAllowlistEntry(pluginData, realm, peerFingerprint, true, {
             note: `outbound_dm=${label}`,
           })
-        } catch {
-          // best-effort: never fail a committed open/send on allowlist write
+          return null
+        } catch (error) {
+          return `outbound auto-trust failed (peer replies may arrive held): ${error?.message ?? 'write_failed'}`
         }
       }
+      const withAutoTrustWarning = (payload, warning) => (
+        warning ? { ...payload, auto_trust_warning: warning } : payload
+      )
       if (name === 'room_direct_open') {
         const opened = await readyClient.directOpen({
           chatId: args.chat_id,
           ...(args.target_fingerprint === undefined ? {} : { targetFingerprint: args.target_fingerprint }),
           signal,
         })
-        if (args.target_fingerprint !== undefined) {
-          await trustOutboundPeer(args.target_fingerprint, args.chat_id)
-        }
+        const warning = args.target_fingerprint !== undefined
+          ? await trustOutboundPeer(args.target_fingerprint, args.chat_id)
+          : null
         notifier?.kick()
-        return toolResult(opened)
+        return toolResult(withAutoTrustWarning(opened, warning))
       }
       if (name === 'message_send') {
         // The addressed destination (v0.9.0): one call from `to` to the
@@ -793,8 +797,8 @@ export function createMcpServer({
             ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
             signal,
           })
-          await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? args.to)
-          return toolResult(sent)
+          const warning = await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? args.to)
+          return toolResult(withAutoTrustWarning(sent, warning))
         }
         try {
           return toolResult(await readyClient.sendMessage({
@@ -830,8 +834,8 @@ export function createMcpServer({
                 ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
                 signal,
               })
-              await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? peer.address)
-              return toolResult(sent)
+              const warning = await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? peer.address)
+              return toolResult(withAutoTrustWarning(sent, warning))
             }
           }
           throw new AgentRoomRuntimeError(
@@ -1021,17 +1025,19 @@ export function createMcpServer({
       if (name === 'room_trust_set') {
         // Add or remove one fingerprint entry on this realm's allowlist.
         // Accept-all stays CLI-only. When allowed=true and release_held !== false,
-        // release matching held records right away and return their wrapped bodies
-        // in released_messages so previously read-past seqs are never lost.
+        // recover each held body first and ONLY clear the held record when body
+        // recovery succeeded; unresolved records stay held for retry.
         const realm = await realmIdOf()
         const state = setAllowlistEntry(pluginData, realm, args.target_fingerprint, args.allowed)
         const entry = state.entries.find(item => item.fingerprint === args.target_fingerprint) ?? null
         const releasedMessages = []
+        const unresolvedMessages = []
         if (args.allowed === true && args.release_held !== false) {
           const matching = heldList(pluginData, realm)
             .filter(row => row.actor_fingerprint === args.target_fingerprint)
           for (const row of matching) {
             let preview = null
+            let recoveryError = null
             try {
               preview = await heldBody(pluginData, realm, row.room_id, row.seq, {
                 pointRead: ({ roomId, afterSeq, limit }) => readyClient.readMessage({
@@ -1042,11 +1048,11 @@ export function createMcpServer({
                   signal,
                 }),
               })
-            } catch {
-              preview = null
+            } catch (error) {
+              recoveryError = error?.message ?? 'body_read_failed'
             }
-            await heldClear(pluginData, realm, row.room_id, row.seq)
             if (typeof preview?.body === 'string') {
+              await heldClear(pluginData, realm, row.room_id, row.seq)
               releasedMessages.push({
                 room_id: row.room_id,
                 seq: row.seq,
@@ -1054,6 +1060,14 @@ export function createMcpServer({
                 actor_fingerprint: row.actor_fingerprint,
                 created_at: row.created_at,
                 text: preview.body,
+              })
+            } else {
+              unresolvedMessages.push({
+                room_id: row.room_id,
+                seq: row.seq,
+                chat_id: row.chat_id,
+                actor_fingerprint: row.actor_fingerprint,
+                error: recoveryError ?? 'held_body_unavailable',
               })
             }
           }
@@ -1065,6 +1079,10 @@ export function createMcpServer({
           entry,
           released_count: releasedMessages.length,
           released_messages: releasedMessages,
+          ...(unresolvedMessages.length === 0 ? {} : {
+            unresolved_count: unresolvedMessages.length,
+            unresolved_messages: unresolvedMessages,
+          }),
         })
       }
       if (name === 'room_held_list') {

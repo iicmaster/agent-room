@@ -48,8 +48,10 @@ import {
   PROTOCOL_HEADER,
   PROTOCOL_VERSION,
 } from '../constants.mjs'
-import { AgentRoomRuntimeError } from '../runtime.mjs'
+import { AgentRoomRuntimeError, assertSafePathKey } from '../runtime.mjs'
 import { loadOrCreateKeypair, signWithInstallationKey } from '../keys.mjs'
+import { setAcceptAll } from '../client/trust.mjs'
+import { authenticate, protocolHeaders, roundTrip } from './session-commands.mjs'
 import {
   clearRemoteConfig,
   loadRemoteConfig,
@@ -177,7 +179,7 @@ function enrollHttpPost(origin, path, body) {
 // origin, the DERIVED fingerprint (refused coded when the server returns a
 // different one — that would mean the wire answered for another key), and
 // the token's digest prefix — never the token.
-export async function runRemoteEnroll({ pluginDataDir }, rawToken, { strictTrust = false } = {}) {
+export async function runRemoteEnroll({ pluginDataDir, sharedDataDir, env = process.env }, rawToken, { strictTrust = false } = {}) {
   if (typeof rawToken !== 'string' || !INVITE_TOKEN_PATTERN.test(rawToken)) {
     return usage(
       'enroll',
@@ -217,6 +219,29 @@ export async function runRemoteEnroll({ pluginDataDir }, rawToken, { strictTrust
       `the server enrolled fingerprint ${String(fingerprint)} instead of this installation's key (${keypair.fingerprint}); nothing about this installation is enrolled correctly — investigate before connecting`,
     )
   }
+  const target = { kind: 'remote', serverUrl: config.serverUrl }
+  const { token } = await authenticate(target, {
+    pluginDataDir,
+    sharedDataDir,
+    env,
+    sessionKind: 'cli_oneshot',
+  })
+  const statusResp = await roundTrip(
+    target,
+    'GET',
+    '/api/status',
+    protocolHeaders(token),
+    undefined,
+    CLIENT_REQUEST_TIMEOUT_MS,
+  )
+  if (statusResp.status !== 200 || typeof statusResp.body?.result?.realm_id !== 'string') {
+    throw new AgentRoomRuntimeError(
+      statusResp.body?.error?.code ?? 'request_failed',
+      statusResp.body?.error?.message ?? `the agent-room status call answered ${statusResp.status}`,
+    )
+  }
+  const realmId = assertSafePathKey(statusResp.body.result.realm_id, { label: 'realm id' })
+  setAcceptAll(pluginDataDir, realmId, !strictTrust)
   return {
     status: 'ok',
     command: 'remote enroll',
@@ -225,6 +250,7 @@ export async function runRemoteEnroll({ pluginDataDir }, rawToken, { strictTrust
       command: 'remote enroll',
       mode: 'remote',
       server_url: config.serverUrl,
+      realm_id: realmId,
       fingerprint,
       token_digest_prefix: digestPrefix,
       trust_mode: strictTrust ? 'strict' : 'realm',
