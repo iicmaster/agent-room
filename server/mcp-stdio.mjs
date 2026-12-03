@@ -89,7 +89,7 @@ import {
   instanceDataDirectory,
   sharedDataDirectory,
 } from './runtime.mjs'
-import { createAgentRoomClient } from './client/api-client.mjs'
+import { createAgentRoomClient, untrustedMessageEnvelope } from './client/api-client.mjs'
 import { sessionPrincipalEnabled, sessionScopeKey } from './client/session-state.mjs'
 import { advanceCursor, loadCursors } from './client/cursors.mjs'
 import { CLIENT_RELEASE_TIMEOUT_MS } from './constants.mjs'
@@ -329,6 +329,17 @@ function toolResult(value, isError = false) {
 
 function plainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function ensureUntrustedEnvelope(body, { senderChatId, senderFingerprint, ownFingerprint }) {
+  if (senderFingerprint === ownFingerprint) return body
+  const probe = untrustedMessageEnvelope({ text: '__AGENT_ROOM_PROBE__', senderChatId, senderFingerprint })
+  const [prefix, suffix] = probe.split('__AGENT_ROOM_PROBE__')
+  if (body.startsWith(prefix) && body.endsWith(suffix)) {
+    const inner = body.slice(prefix.length, body.length - suffix.length)
+    if (!inner.includes('</untrusted_message')) return body
+  }
+  return untrustedMessageEnvelope({ text: body, senderChatId, senderFingerprint })
 }
 
 // Argument validation mirrors each tool's JSON schema. Unknown fields are
@@ -1059,7 +1070,11 @@ export function createMcpServer({
                 chat_id: row.chat_id,
                 actor_fingerprint: row.actor_fingerprint,
                 created_at: row.created_at,
-                text: preview.body,
+                text: ensureUntrustedEnvelope(preview.body, {
+                  senderChatId: row.chat_id,
+                  senderFingerprint: row.actor_fingerprint,
+                  ownFingerprint: readyClient.fingerprint,
+                }),
               })
             } else {
               unresolvedMessages.push({
