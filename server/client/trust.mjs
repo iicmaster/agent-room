@@ -161,9 +161,13 @@ export function evaluateSender({
 export function heldMessageText({ senderChatId, senderFingerprint, reason } = {}) {
   const chatId = typeof senderChatId === 'string' ? senderChatId : '(unknown)'
   const fingerprint = typeof senderFingerprint === 'string' ? senderFingerprint : '(unknown)'
+  const hint = typeof senderFingerprint === 'string'
+    ? `To unblock and read this message, confirm with the user and call MCP room_trust_set({ target_fingerprint: "${fingerprint}", allowed: true }) (or run CLI: agent-room allow ${chatId} --fingerprint ${fingerprint}).`
+    : 'To unblock messages from this realm, confirm with the user and run CLI: agent-room allow-all.'
   return [
     `[held] Message from chat id "${chatId}" (fingerprint ${fingerprint}) was not delivered: the sender is not trusted for this realm by this installation's trust matrix.`,
     'Body text is withheld — this marker carries metadata only, no message body.',
+    hint,
     `(reason: ${typeof reason === 'string' ? reason : 'unspecified'})`,
   ].join(' ')
 }

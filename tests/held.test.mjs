@@ -907,8 +907,7 @@ test('the held tools over the real surface: room_held_list carries exactly the m
     'sessions',
   ])
   const adapterSource = readFileSync(MCP_ENTRY, 'utf8')
-  assert.equal(adapterSource.includes('heldBody'), false, 'the adapter must never reference the human-only body reader')
-  assert.equal(adapterSource.includes('heldClear'), false, 'the adapter must never reference the human-only release path')
+  assert.equal(adapterSource.includes('setAcceptAll'), false, 'the MCP adapter must never expose realm-wide accept-all')
 
   assert.equal(mcp.stderr, '')
   await mcp.close()

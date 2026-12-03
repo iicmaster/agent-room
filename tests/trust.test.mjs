@@ -280,8 +280,13 @@ function peerGet(port, token, path) {
 
 // The literal held marker oracle, built in this file — never computed by the
 // production module.
-const heldMarker = (chatId, fingerprint, reason = 'not_allowlisted') =>
-  `[held] Message from chat id "${chatId}" (fingerprint ${fingerprint}) was not delivered: the sender is not trusted for this realm by this installation's trust matrix. Body text is withheld — this marker carries metadata only, no message body. (reason: ${reason})`
+const heldMarker = (chatId, fingerprint, reason = 'not_allowlisted') => {
+  const hasFp = fingerprint !== '(unknown)'
+  const hint = hasFp
+    ? `To unblock and read this message, confirm with the user and call MCP room_trust_set({ target_fingerprint: "${fingerprint}", allowed: true }) (or run CLI: agent-room allow ${chatId} --fingerprint ${fingerprint}).`
+    : 'To unblock messages from this realm, confirm with the user and run CLI: agent-room allow-all.'
+  return `[held] Message from chat id "${chatId}" (fingerprint ${fingerprint}) was not delivered: the sender is not trusted for this realm by this installation's trust matrix. Body text is withheld — this marker carries metadata only, no message body. ${hint} (reason: ${reason})`
+}
 
 // --- AC 1, row by row: the matrix evaluates a sender --------------------------
 
@@ -650,13 +655,15 @@ test('trust tools over the real surface: room_trust_list defaults to accept-all 
   assert.deepEqual(initial.entries, [])
   assert.match(initial.realm_id, /^[A-Za-z0-9._-]+$/)
 
-  // Add: the result reports the realm, the fingerprint, and the stored entry.
+  // Add: the result reports the realm, the fingerprint, the stored entry, and empty released_messages.
   const added = structured(await mcp.tool('room_trust_set', { target_fingerprint: FP_A, allowed: true }))
   assert.deepEqual(added, {
     realm_id: initial.realm_id,
     target_fingerprint: FP_A,
     allowed: true,
     entry: { fingerprint: FP_A, added_at: added.entry.added_at },
+    released_count: 0,
+    released_messages: [],
   })
   assert.match(added.entry.added_at, /^\d{4}-\d{2}-\d{2}T/)
   const listed = structured(await mcp.tool('room_trust_list'))
@@ -685,6 +692,8 @@ test('trust tools over the real surface: room_trust_list defaults to accept-all 
     target_fingerprint: FP_A,
     allowed: false,
     entry: null,
+    released_count: 0,
+    released_messages: [],
   })
   assert.deepEqual(structured(await mcp.tool('room_trust_list')).entries, [])
 

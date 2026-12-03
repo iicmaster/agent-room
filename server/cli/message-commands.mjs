@@ -57,7 +57,7 @@ import {
   sessionScopeKey,
 } from '../client/session-state.mjs'
 import { advanceCursor, loadCursors } from '../client/cursors.mjs'
-import { LOCAL_TRANSPORT, REMOTE_TRANSPORT, applyTrustMatrix, evaluateSender, filterPeerOfflineCandidates, loadAllowlist } from '../client/trust.mjs'
+import { LOCAL_TRANSPORT, REMOTE_TRANSPORT, applyTrustMatrix, evaluateSender, filterPeerOfflineCandidates, loadAllowlist, setAllowlistEntry } from '../client/trust.mjs'
 import { ensureServer, readRuntimeRecord } from '../client/ensure-server.mjs'
 import { loadRemoteConfig } from '../client/remote-config.mjs'
 import { authenticate, protocolHeaders, roundTrip } from './session-commands.mjs'
@@ -1073,6 +1073,21 @@ async function runAddressedSend({
           thrown.offlineNote = note
         }
         throw thrown
+      }
+      const sentResult = sent.body?.result
+      const peerFingerprint = sentResult?.peer?.fingerprint
+      if (
+        (sentResult?.status === 'committed' || sentResult?.status === 'duplicate_dropped')
+        && typeof peerFingerprint === 'string'
+        && peerFingerprint !== fingerprint
+      ) {
+        try {
+          setAllowlistEntry(pluginDataDir, realmId, peerFingerprint, true, {
+            note: `outbound_dm=${sentResult?.peer?.address ?? wireTo}`,
+          })
+        } catch {
+          // best-effort: never fail a committed send on allowlist persistence
+        }
       }
       return addressedResultReceipt({
         command, to: wireTo, result: sent.body.result, clientMessageId, realmId, origin, transport,

@@ -102,6 +102,8 @@ import {
   setAllowlistEntry,
 } from './client/trust.mjs'
 import {
+  heldBody,
+  heldClear,
   heldCount,
   heldList,
   registerHeldMessages,
@@ -239,7 +241,7 @@ const TOOL_DESCRIPTORS = Object.freeze([
   },
   {
     name: 'room_trust_set',
-    description: 'Allow or disallow one sender key fingerprint on this installation\'s per-realm allowlist for the current Agent Room realm. allowed=true adds the fingerprint, so that sender\'s future messages in this Agent Room realm deliver; allowed=false removes it, so they are held again (metadata only, body withheld) — already-read messages are not withdrawn. Trust binds key fingerprints, never Chat ID names: a reused name or a replaced key inherits nothing. Accept-all is a human CLI decision and cannot be set here.',
+    description: 'Allow or disallow one sender key fingerprint on this installation\'s per-realm allowlist for the current Agent Room realm. When allowed=true (and release_held is not false), clears held messages for that fingerprint and immediately returns them in released_messages (still wrapped in untrusted_message) so no messages are lost past the read cursor. Ask the user to confirm in chat before calling allowed=true for an unknown sender. Accept-all stays CLI-only.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -247,12 +249,13 @@ const TOOL_DESCRIPTORS = Object.freeze([
       properties: {
         target_fingerprint: { type: 'string', pattern: FINGERPRINT_SCHEMA_PATTERN, description: 'The sender key fingerprint to allow or disallow for this realm — never a Chat ID.' },
         allowed: { type: 'boolean', description: 'true adds the fingerprint to the realm allowlist; false removes it.' },
+        release_held: { type: 'boolean', default: true, description: 'When allowed=true, immediately clear and return held messages from this fingerprint (default true).' },
       },
     },
   },
   {
     name: 'room_held_list',
-    description: 'List the messages this installation has HELD in the current Agent Room realm — senders the trust matrix does not deliver. Metadata only, never body text: sender chat id, key fingerprint, room, sequence, time, byte size, and the realm\'s held count. Bodies stay withheld until a human releases the sender with the agent-room CLI; list agents with room_presence, then use this to tell the human what awaits their trust decision.',
+    description: 'List the messages this installation has HELD in the current Agent Room realm — senders the trust matrix does not deliver. Metadata only, never body text: sender chat id, key fingerprint, room, sequence, time, byte size, and the realm\'s held count. Bodies stay withheld until the user approves the sender; after user confirmation, call room_trust_set({ target_fingerprint, allowed: true }) to unblock and receive held messages (or have the user run CLI agent-room allow).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -263,7 +266,7 @@ const TOOL_DESCRIPTORS = Object.freeze([
   },
   {
     name: 'room_held_count',
-    description: 'Count the messages this installation has HELD in the current Agent Room realm, waiting for a human trust decision. Metadata only — no held body text exists on any tool; use room_held_list for the per-message metadata.',
+    description: 'Count the messages this installation has HELD in the current Agent Room realm. Metadata only — no held body text is returned here; use room_held_list to inspect sender metadata and fingerprint, ask user confirmation, and call room_trust_set({ target_fingerprint, allowed: true }) to unblock and release.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -292,7 +295,7 @@ export const TOOL_ARGUMENT_FIELDS = Object.freeze(new Map([
   ['message_read', Object.freeze(new Set(['room_id', 'after_seq', 'limit', 'wait_ms']))],
   ['room_status', Object.freeze(new Set([]))],
   ['room_trust_list', Object.freeze(new Set([]))],
-  ['room_trust_set', Object.freeze(new Set(['target_fingerprint', 'allowed']))],
+  ['room_trust_set', Object.freeze(new Set(['target_fingerprint', 'allowed', 'release_held']))],
   ['room_held_list', Object.freeze(new Set(['room_id']))],
   ['room_held_count', Object.freeze(new Set([]))],
   ['room_list', Object.freeze(new Set([]))],
@@ -381,6 +384,7 @@ function validateArguments(name, args) {
     if (typeof args.target_fingerprint !== 'string') return 'target_fingerprint must be a string'
     if (!FINGERPRINT_PATTERN.test(args.target_fingerprint)) return 'target_fingerprint must be sha256: followed by 64 lowercase hex characters'
     if (typeof args.allowed !== 'boolean') return 'allowed must be a boolean'
+    if (args.release_held !== undefined && typeof args.release_held !== 'boolean') return 'release_held must be a boolean'
   }
   if (name === 'room_held_list') {
     if (args.room_id !== undefined) {
@@ -754,12 +758,26 @@ export function createMcpServer({
       if (name === 'room_presence') {
         return toolResult(await readyClient.presence({ includeOffline: args.include_offline ?? false, signal }))
       }
+      const trustOutboundPeer = async (peerFingerprint, label) => {
+        if (typeof peerFingerprint !== 'string' || peerFingerprint === readyClient.fingerprint) return
+        try {
+          const realm = await realmIdOf()
+          setAllowlistEntry(pluginData, realm, peerFingerprint, true, {
+            note: `outbound_dm=${label}`,
+          })
+        } catch {
+          // best-effort: never fail a committed open/send on allowlist write
+        }
+      }
       if (name === 'room_direct_open') {
         const opened = await readyClient.directOpen({
           chatId: args.chat_id,
           ...(args.target_fingerprint === undefined ? {} : { targetFingerprint: args.target_fingerprint }),
           signal,
         })
+        if (args.target_fingerprint !== undefined) {
+          await trustOutboundPeer(args.target_fingerprint, args.chat_id)
+        }
         notifier?.kick()
         return toolResult(opened)
       }
@@ -768,21 +786,59 @@ export function createMcpServer({
         // committed seq — the sender is this process's session principal,
         // never derived from the address. The room path is unchanged.
         if (args.to !== undefined) {
-          return toolResult(await readyClient.sendToAddress({
+          const sent = await readyClient.sendToAddress({
             to: args.to,
             clientMessageId: args.client_message_id,
             text: args.text,
             ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
             signal,
-          }))
+          })
+          await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? args.to)
+          return toolResult(sent)
         }
-        return toolResult(await readyClient.sendMessage({
-          roomId: args.room_id,
-          clientMessageId: args.client_message_id,
-          text: args.text,
-          ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
-          signal,
-        }))
+        try {
+          return toolResult(await readyClient.sendMessage({
+            roomId: args.room_id,
+            clientMessageId: args.client_message_id,
+            text: args.text,
+            ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
+            signal,
+          }))
+        } catch (error) {
+          const noLegacyConfig = error instanceof AgentRoomRuntimeError
+            && error.code === 'invalid_request'
+            && /No Chat ID is configured/.test(error.message)
+          if (!noLegacyConfig || !sessionPrincipalOn) throw error
+          // Bootstrapped sessions without setup config can still send by
+          // resolving a direct session-pair room_id to its peer session address.
+          const listed = await readyClient.listRooms({ signal, session: true })
+          const directMatch = (Array.isArray(listed?.rooms) ? listed.rooms : []).find(
+            room => room?.room_id === args.room_id
+              && room?.kind === 'direct'
+              && typeof room?.peer_session_id === 'string',
+          )
+          if (directMatch) {
+            const directory = await readyClient.listSessions({ signal })
+            const peer = (Array.isArray(directory?.sessions) ? directory.sessions : []).find(
+              item => item?.session_id === directMatch.peer_session_id && typeof item?.address === 'string',
+            )
+            if (peer) {
+              const sent = await readyClient.sendToAddress({
+                to: peer.address,
+                clientMessageId: args.client_message_id,
+                text: args.text,
+                ...(args.reply_to_seq === undefined ? {} : { replyToSeq: args.reply_to_seq }),
+                signal,
+              })
+              await trustOutboundPeer(sent?.peer?.fingerprint, sent?.peer?.address ?? peer.address)
+              return toolResult(sent)
+            }
+          }
+          throw new AgentRoomRuntimeError(
+            'invalid_request',
+            'This session was initialized with bootstrap (no legacy Chat ID configured). Pass `to` (a peer session address from `sessions`) to message_send, or run "agent-room setup" for broadcast/legacy rooms.',
+          )
+        }
       }
       if (name === 'message_read') {
         // Cursor discipline (Story 2.1): an omitted after_seq resumes from the
@@ -964,27 +1020,58 @@ export function createMcpServer({
       }
       if (name === 'room_trust_set') {
         // Add or remove one fingerprint entry on this realm's allowlist.
-        // Accept-all is deliberately unreachable from here: the schema closes
-        // without it, and the storage API that flips it belongs to the human
-        // CLI (Story 3.4). Removal affects future delivery only — already-
-        // ingested text is never retroactively withdrawn.
+        // Accept-all stays CLI-only. When allowed=true and release_held !== false,
+        // release matching held records right away and return their wrapped bodies
+        // in released_messages so previously read-past seqs are never lost.
         const realm = await realmIdOf()
         const state = setAllowlistEntry(pluginData, realm, args.target_fingerprint, args.allowed)
         const entry = state.entries.find(item => item.fingerprint === args.target_fingerprint) ?? null
+        const releasedMessages = []
+        if (args.allowed === true && args.release_held !== false) {
+          const matching = heldList(pluginData, realm)
+            .filter(row => row.actor_fingerprint === args.target_fingerprint)
+          for (const row of matching) {
+            let preview = null
+            try {
+              preview = await heldBody(pluginData, realm, row.room_id, row.seq, {
+                pointRead: ({ roomId, afterSeq, limit }) => readyClient.readMessage({
+                  roomId,
+                  afterSeq,
+                  limit,
+                  waitMs: 0,
+                  signal,
+                }),
+              })
+            } catch {
+              preview = null
+            }
+            await heldClear(pluginData, realm, row.room_id, row.seq)
+            if (typeof preview?.body === 'string') {
+              releasedMessages.push({
+                room_id: row.room_id,
+                seq: row.seq,
+                chat_id: row.chat_id,
+                actor_fingerprint: row.actor_fingerprint,
+                created_at: row.created_at,
+                text: preview.body,
+              })
+            }
+          }
+        }
         return toolResult({
           realm_id: realm,
           target_fingerprint: args.target_fingerprint,
           allowed: args.allowed,
           entry,
+          released_count: releasedMessages.length,
+          released_messages: releasedMessages,
         })
       }
       if (name === 'room_held_list') {
         // Plugin-local state only, and METADATA ONLY: heldList projects every
         // row through a fixed whitelist (realm, sender chat id, fingerprint,
-        // room, seq, time, size, reason), so no body byte can reach this
-        // result — the pipeline's body-recovery and release functions are
-        // human-surface code this adapter never imports. held_count is the
-        // realm-wide total, independent of the room filter.
+        // room, seq, time, size, reason), so no body byte leaks here; held bodies
+        // release only after explicit trust approval via room_trust_set or CLI allow.
         const realm = await realmIdOf()
         const messages = heldList(pluginData, realm, args.room_id === undefined ? {} : { roomId: args.room_id })
         return toolResult({

@@ -33,7 +33,7 @@ import {
   writeScopeBinding,
 } from '../client/session-state.mjs'
 import { loadRemoteConfig, saveRemoteConfig, validateRemoteServerUrl } from '../client/remote-config.mjs'
-import { LOCAL_TRANSPORT } from '../client/trust.mjs'
+import { LOCAL_TRANSPORT, setAcceptAll } from '../client/trust.mjs'
 import { authenticate, protocolHeaders, roundTrip } from './session-commands.mjs'
 import {
   buildSnippet,
@@ -83,11 +83,16 @@ function parseBootstrapArgs(tokens) {
     json: false,
     install: false,
     print: false,
+    strictTrust: false,
   }
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]
     if (token === '--json') {
       flags.json = true
+      continue
+    }
+    if (token === '--strict-trust') {
+      flags.strictTrust = true
       continue
     }
     if (token === '--install' || token === '--print') {
@@ -104,7 +109,7 @@ function parseBootstrapArgs(tokens) {
       continue
     }
     if (token.startsWith('--')) {
-      return { error: `unknown option "${token}"; expected: agent-room bootstrap [--remote <https-origin> --invite <token>] [--harness ${HARNESS_NAMES.join('|')}] [--install | --print] [--scope <key>] [--json]` }
+      return { error: `unknown option "${token}"; expected: agent-room bootstrap [--remote <https-origin> --invite <token>] [--strict-trust] [--harness ${HARNESS_NAMES.join('|')}] [--install | --print] [--scope <key>] [--json]` }
     }
     return { error: `unexpected argument "${token}"; agent-room bootstrap takes options only` }
   }
@@ -125,9 +130,14 @@ function validateInstallerFlags(flags) {
   }
   // Install/print mode is config-only; enrollment flags have no meaning here
   // and must never influence a host config file (no token can leak in).
-  const incompatible = ['remote', 'invite', 'scope'].filter(key => flags[key] !== undefined)
+  const incompatible = [
+    ['remote', '--remote'],
+    ['invite', '--invite'],
+    ['scope', '--scope'],
+    ['strictTrust', '--strict-trust'],
+  ].filter(([key, _flag]) => flags[key] !== undefined && flags[key] !== false)
   if (incompatible.length > 0) {
-    return `--${incompatible[0]} is not valid with --install/--print (config-only mode; no token is written)`
+    return `${incompatible[0][1]} is not valid with --install/--print (config-only mode; no token is written)`
   }
   return null
 }
@@ -420,6 +430,14 @@ export async function runBootstrapCommand(tokens, deps) {
       )
     }
     const realmId = assertSafePathKey(statusResp.body.result.realm_id, { label: 'realm id' })
+    if (hasRemote) {
+      // Personal-First default: devices enrolled with the owner's one-time
+      // invite trust the enrolled realm immediately unless --strict-trust is passed.
+      setAcceptAll(pluginDataDir, realmId, !flags.strictTrust)
+    }
+    const trustMode = hasRemote
+      ? (flags.strictTrust ? 'strict' : 'realm')
+      : (mode === 'local' ? 'local' : 'configured')
 
     const roundTripOrThrow = async (method, path, headers, body) => {
       const response = await roundTrip(target, method, path, headers, body, remainingBudgetMs(deadlineMs))
@@ -492,6 +510,7 @@ export async function runBootstrapCommand(tokens, deps) {
       mode,
       origin,
       realm_id: realmId,
+      trust_mode: trustMode,
       scope,
       session_id: principal.sessionId,
       base_name: principal.baseName,
@@ -514,7 +533,7 @@ export async function runBootstrapCommand(tokens, deps) {
     const lines = [
       `agent-room bootstrap: ${principal.address} (${locality} ${selfRow.presence})`,
       `scope: ${scope}`,
-      `realm: ${realmId} (${origin})`,
+      `realm: ${realmId} (${origin}, trust: ${trustMode})`,
       `nofile: ${nofile.message}`,
       ...instructions.map(line => `  - ${line}`),
     ]

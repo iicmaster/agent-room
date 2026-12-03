@@ -119,7 +119,12 @@ export function createBareIdSendOperations({ dedup, identity, pairRooms, message
       kind: 'committed',
       roomId: room.id,
       seq: outcome.message.seq,
-      peer: { session_id: peer.session_id, address: peer.address, presence: peerPresence },
+      peer: {
+        session_id: peer.session_id,
+        address: peer.address,
+        fingerprint: peer.installation_fingerprint,
+        presence: peerPresence,
+      },
       ...(warnLine === undefined ? {} : { warnLine }),
     }
   }
