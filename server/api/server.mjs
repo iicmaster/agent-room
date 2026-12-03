@@ -2218,7 +2218,12 @@ registerHandler('POST /api/messages', async function addressedSendRoute(context)
         })
         return {
           outcome: cleanOutcome,
-          peerFacts: { session_id: peer.session_id, address: peer.address, presence: peerPresence },
+          peerFacts: {
+            session_id: peer.session_id,
+            address: peer.address,
+            fingerprint: peer.installation_fingerprint,
+            presence: peerPresence,
+          },
           ...(warnLine === undefined ? {} : { warnLine }),
         }
       },

@@ -222,8 +222,8 @@ async function reserveEphemeralPort() {
 // A real `agent-room remote enroll` CLI child: the shipped bin's dispatch,
 // with PLUGIN_DATA pointed at a fresh installation dir and the test root
 // added through NODE_EXTRA_CA_CERTS (no verification override anywhere).
-function spawnCliChild(t, { pluginData, token, caPath }) {
-  const child = spawn(process.execPath, [CLI_ENTRY, 'remote', 'enroll', token], {
+function spawnCliChild(t, { pluginData, token, caPath, extraArgs = [] }) {
+  const child = spawn(process.execPath, [CLI_ENTRY, 'remote', 'enroll', token, ...extraArgs], {
     env: {
       PATH: process.env.PATH ?? '',
       LANG: process.env.LANG ?? 'C.UTF-8',
@@ -802,7 +802,25 @@ test('remote enroll rides the frozen route over real TLS: one redacted receipt, 
   assert.equal(receipt.command, 'remote enroll')
   assert.equal(receipt.mode, 'remote')
   assert.equal(receipt.server_url, origin)
+  assert.equal(receipt.trust_mode, 'realm')
   assert.equal(receipt.enrolled, true)
+  const realmAllowlist = JSON.parse(readFileSync(join(pluginData, 'realms', receipt.realm_id, 'allowlist.json'), 'utf8'))
+  assert.equal(realmAllowlist.accept_all, true, 'default remote enroll persists realm trust_mode=realm')
+
+  // Strict opt-in: remote enroll <token> --strict-trust persists accept_all=false.
+  const strictMint = mintViaStore(dataDir)
+  const strictPlugin = makeInstallation(t, parent, 'strict', origin)
+  const strictEnroll = await spawnCliChild(t, {
+    pluginData: strictPlugin,
+    token: strictMint.token,
+    caPath,
+    extraArgs: ['--strict-trust'],
+  })()
+  assert.equal(strictEnroll.code, 0, strictEnroll.stderr)
+  const [strictReceipt] = jsonLines(strictEnroll.stdout)
+  assert.equal(strictReceipt.trust_mode, 'strict')
+  const strictAllowlist = JSON.parse(readFileSync(join(strictPlugin, 'realms', strictReceipt.realm_id, 'allowlist.json'), 'utf8'))
+  assert.equal(strictAllowlist.accept_all, false, '--strict-trust persists accept_all=false')
   assert.equal(receipt.fingerprint, installationFingerprint(pluginData), 'the returned fingerprint is the installation keypair\'s')
   const expectedPrefix = createHash('sha256')
     .update(Buffer.from(minted.token.slice(INVITE_TOKEN_PREFIX.length), 'base64url'))

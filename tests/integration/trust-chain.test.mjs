@@ -109,7 +109,7 @@ function literalForeignEnvelope({ senderChatId, senderFingerprint, text }) {
 // The literal held marker oracle: metadata (sender chat id, fingerprint) and
 // the recorded reason, and never a byte of the body.
 const heldMarker = (chatId, fingerprint, reason = 'not_allowlisted') =>
-  `[held] Message from chat id "${chatId}" (fingerprint ${fingerprint}) was not delivered: the sender is not trusted for this realm by this installation's trust matrix. Body text is withheld — this marker carries metadata only, no message body. (reason: ${reason})`
+  `[held] Message from chat id "${chatId}" (fingerprint ${fingerprint}) was not delivered: the sender is not trusted for this realm by this installation's trust matrix. Body text is withheld — this marker carries metadata only, no message body. To unblock and read this message, confirm with the user and call MCP room_trust_set({ target_fingerprint: "${fingerprint}", allowed: true }) (or run CLI: agent-room allow ${chatId} --fingerprint ${fingerprint}). (reason: ${reason})`
 
 // The held list's one metadata line per record, as a literal template (the
 // shape `held list` and `held show` print).

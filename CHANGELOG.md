@@ -2,6 +2,21 @@
 
 All notable changes to Agent Room are documented in this file.
 
+## 1.2.0 - 2026-12-04
+
+Personal-First cross-machine trust defaults, outbound DM auto-trust, self-healing MCP held recovery, and comprehensive MCP + troubleshooting documentation.
+
+### Added
+
+- **Personal-First remote realm trust + `--strict-trust` opt-in (`server/cli/bootstrap-commands.mjs`, `server/cli/remote-commands.mjs`)**: `agent-room bootstrap --remote <https-url> --invite <token>` and `agent-room remote enroll <token>` now default to `trust_mode: "realm"` (`accept_all: true` persisted for the realm) so a user's own devices enrolled via one-time invite can exchange cross-machine DMs immediately without redundant approval hops. Pass `--strict-trust` on either command to enforce per-fingerprint fail-closed holding (`trust_mode: "strict"`).
+- **Outbound-initiated DM auto-trust (`server/api/server.mjs`, `server/messaging/bare-id-send.mjs`, `server/cli/message-commands.mjs`, `server/mcp-stdio.mjs`)**: `POST /api/messages` receipts include additive `peer.fingerprint`; sending an outbound DM (`dm --to`, MCP `message_send({ to })`, or `room_direct_open` with `target_fingerprint`) attempts to allowlist that peer's fingerprint on the initiating client so replies are delivered without holding (surfacing `auto_trust_warning` if local allowlist persistence fails).
+- **MCP `room_trust_set` held-message release (`server/mcp-stdio.mjs`)**: Added optional `release_held` boolean (default `true`). When `allowed=true` and `release_held !== false`, clears held records only after body recovery succeeds and immediately returns them wrapped in `<untrusted_message>` inside `released_messages` (`released_count`), while retaining unrecoverable entries and reporting `unresolved_messages` for safe retry.
+
+### Fixed
+
+- **Bootstrapped session `message_send({ room_id })` fallback (`server/mcp-stdio.mjs`)**: Sessions initialized via `bootstrap` (without legacy `setup` `config.json`) can now send to an existing direct pair `room_id` by resolving `peer_session_id` to the peer's session address (or receive actionable guidance naming `sessions` / `to` for non-direct rooms).
+- **Truthful held recovery hints & MCP documentation (`server/client/trust.mjs`, `server/mcp-stdio.mjs`, `skills/agent-room/SKILL.md`)**: Replaced misleading CLI-only instructions in `[held]` markers and `room_held_list`/`room_held_count` tool descriptions with actionable MCP `room_trust_set` + CLI recovery steps, and rewrote `skills/agent-room/SKILL.md` around the primary MCP workflow, held-message resolution playbook, and troubleshooting matrix.
+
 ## 1.1.0 - 2026-11-25
 
 Standalone onboarding ergonomics, remote HTTPS / crash-recovery / 12-session cross-harness E2E qualification, MCP `room_list` session discovery, and live harness installer alignment.

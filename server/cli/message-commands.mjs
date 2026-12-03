@@ -57,7 +57,7 @@ import {
   sessionScopeKey,
 } from '../client/session-state.mjs'
 import { advanceCursor, loadCursors } from '../client/cursors.mjs'
-import { LOCAL_TRANSPORT, REMOTE_TRANSPORT, applyTrustMatrix, evaluateSender, filterPeerOfflineCandidates, loadAllowlist } from '../client/trust.mjs'
+import { LOCAL_TRANSPORT, REMOTE_TRANSPORT, applyTrustMatrix, evaluateSender, filterPeerOfflineCandidates, loadAllowlist, setAllowlistEntry } from '../client/trust.mjs'
 import { ensureServer, readRuntimeRecord } from '../client/ensure-server.mjs'
 import { loadRemoteConfig } from '../client/remote-config.mjs'
 import { authenticate, protocolHeaders, roundTrip } from './session-commands.mjs'
@@ -907,7 +907,7 @@ function sessionHeadersOf(capability) {
   }
 }
 
-function addressedResultReceipt({ command, to, result, clientMessageId, realmId, origin, transport }) {
+function addressedResultReceipt({ command, to, result, clientMessageId, realmId, origin, transport, autoTrustWarning = null }) {
   const base = {
     ok: true,
     command,
@@ -919,6 +919,7 @@ function addressedResultReceipt({ command, to, result, clientMessageId, realmId,
     transport,
     ...(result.route_fallback === true ? { route_fallback: true } : {}),
     ...(result.peer === undefined ? {} : { peer: result.peer }),
+    ...(autoTrustWarning === null ? {} : { auto_trust_warning: autoTrustWarning }),
   }
   if (result.status === 'storage_low') {
     return {
@@ -1074,8 +1075,24 @@ async function runAddressedSend({
         }
         throw thrown
       }
+      const sentResult = sent.body?.result
+      const peerFingerprint = sentResult?.peer?.fingerprint
+      let autoTrustWarning = null
+      if (
+        (sentResult?.status === 'committed' || sentResult?.status === 'duplicate_dropped')
+        && typeof peerFingerprint === 'string'
+        && peerFingerprint !== fingerprint
+      ) {
+        try {
+          setAllowlistEntry(pluginDataDir, realmId, peerFingerprint, true, {
+            note: `outbound_dm=${sentResult?.peer?.address ?? wireTo}`,
+          })
+        } catch (error) {
+          autoTrustWarning = `outbound auto-trust failed (peer replies may arrive held): ${error?.message ?? 'write_failed'}`
+        }
+      }
       return addressedResultReceipt({
-        command, to: wireTo, result: sent.body.result, clientMessageId, realmId, origin, transport,
+        command, to: wireTo, result: sent.body.result, clientMessageId, realmId, origin, transport, autoTrustWarning,
       })
     }
     // Story 2.1 (retro F-10): no `finally` release. This command used to

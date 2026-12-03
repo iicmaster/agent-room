@@ -48,8 +48,10 @@ import {
   PROTOCOL_HEADER,
   PROTOCOL_VERSION,
 } from '../constants.mjs'
-import { AgentRoomRuntimeError } from '../runtime.mjs'
+import { AgentRoomRuntimeError, assertSafePathKey } from '../runtime.mjs'
 import { loadOrCreateKeypair, signWithInstallationKey } from '../keys.mjs'
+import { setAcceptAll } from '../client/trust.mjs'
+import { authenticate, protocolHeaders, roundTrip } from './session-commands.mjs'
 import {
   clearRemoteConfig,
   loadRemoteConfig,
@@ -177,7 +179,7 @@ function enrollHttpPost(origin, path, body) {
 // origin, the DERIVED fingerprint (refused coded when the server returns a
 // different one — that would mean the wire answered for another key), and
 // the token's digest prefix — never the token.
-export async function runRemoteEnroll({ pluginDataDir }, rawToken) {
+export async function runRemoteEnroll({ pluginDataDir, sharedDataDir, env = process.env }, rawToken, { strictTrust = false } = {}) {
   if (typeof rawToken !== 'string' || !INVITE_TOKEN_PATTERN.test(rawToken)) {
     return usage(
       'enroll',
@@ -217,6 +219,29 @@ export async function runRemoteEnroll({ pluginDataDir }, rawToken) {
       `the server enrolled fingerprint ${String(fingerprint)} instead of this installation's key (${keypair.fingerprint}); nothing about this installation is enrolled correctly — investigate before connecting`,
     )
   }
+  const target = { kind: 'remote', serverUrl: config.serverUrl }
+  const { token } = await authenticate(target, {
+    pluginDataDir,
+    sharedDataDir,
+    env,
+    sessionKind: 'cli_oneshot',
+  })
+  const statusResp = await roundTrip(
+    target,
+    'GET',
+    '/api/status',
+    protocolHeaders(token),
+    undefined,
+    CLIENT_REQUEST_TIMEOUT_MS,
+  )
+  if (statusResp.status !== 200 || typeof statusResp.body?.result?.realm_id !== 'string') {
+    throw new AgentRoomRuntimeError(
+      statusResp.body?.error?.code ?? 'request_failed',
+      statusResp.body?.error?.message ?? `the agent-room status call answered ${statusResp.status}`,
+    )
+  }
+  const realmId = assertSafePathKey(statusResp.body.result.realm_id, { label: 'realm id' })
+  setAcceptAll(pluginDataDir, realmId, !strictTrust)
   return {
     status: 'ok',
     command: 'remote enroll',
@@ -225,8 +250,10 @@ export async function runRemoteEnroll({ pluginDataDir }, rawToken) {
       command: 'remote enroll',
       mode: 'remote',
       server_url: config.serverUrl,
+      realm_id: realmId,
       fingerprint,
       token_digest_prefix: digestPrefix,
+      trust_mode: strictTrust ? 'strict' : 'realm',
       enrolled: true,
     })],
   }
@@ -266,13 +293,22 @@ export async function runRemoteFamilyCommand(subcommand, tokens, deps) {
       // The invite token is a SECRET: usage messages never echo a positional
       // value (it may be the token) — the grammar error names the shape, the
       // operator re-reads the mint receipt.
-      if (tokens.length === 0) {
+      let strictTrust = false
+      const positional = []
+      for (const token of tokens) {
+        if (token === '--strict-trust') {
+          strictTrust = true
+          continue
+        }
+        if (token.startsWith('--')) {
+          return usage('enroll', `unknown option "${token}"; expected: agent-room remote enroll <invite-token> [--strict-trust]`)
+        }
+        positional.push(token)
+      }
+      if (positional.length === 0) {
         return usage('enroll', 'expected exactly one invite token: agent-room remote enroll <invite-token>')
       }
-      if (tokens[0].startsWith('--')) {
-        return usage('enroll', `unknown option "${tokens[0]}"; see "agent-room help"`)
-      }
-      if (tokens.length > 1) {
+      if (positional.length > 1) {
         return usage('enroll', 'unexpected extra argument; expected exactly one invite token: agent-room remote enroll <invite-token>')
       }
       // `return await`, deliberately: runRemoteEnroll is async, and its coded
@@ -282,7 +318,7 @@ export async function runRemoteFamilyCommand(subcommand, tokens, deps) {
       // hands the rejection to the CALLER's await instead — the rejection
       // settles after this try has exited — and the entrypoint would die on
       // it rather than print the family's one JSON stderr line.
-      return await runRemoteEnroll(deps, tokens[0])
+      return await runRemoteEnroll(deps, positional[0], { strictTrust })
     }
     const attempted = ['remote', subcommand].filter(part => part !== undefined).join(' ')
     return usage(String(subcommand ?? ''), `"${attempted}" is not a remote command; remote commands are: set, show, clear, enroll`)
