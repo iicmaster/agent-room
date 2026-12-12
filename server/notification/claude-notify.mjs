@@ -606,7 +606,7 @@ export function writeClaudeNotifyConfig(pluginDataDir, config) {
   atomicWriteJson(claudeNotifyConfigPath(pluginDataDir), { version: 1, ...config })
 }
 
-export function readClaudeNotifyStatus(pluginDataDir) {
+function readClaudeNotifyStatusRaw(pluginDataDir) {
   if (!pluginDataDir) return null
   const path = claudeNotifyStatusPath(pluginDataDir)
   if (!existsSync(path)) return null
@@ -616,6 +616,27 @@ export function readClaudeNotifyStatus(pluginDataDir) {
   } catch {
     return null
   }
+}
+
+export function readClaudeNotifyStatus(pluginDataDir) {
+  if (!pluginDataDir) return null
+  const doc = readClaudeNotifyStatusRaw(pluginDataDir)
+  const overflow = readOverflowDrops(claudeNotifySpoolDir(pluginDataDir))
+  if (!doc) {
+    if (overflow.count === 0) return null
+    return {
+      version: 1,
+      updated_at: null,
+      last_result: null,
+      dropped_count: overflow.count,
+      hourly_timestamps: [],
+      last_wake_by_target: {},
+      last_seq_by_room: {},
+    }
+  }
+  if (overflow.count === 0) return doc
+  const baseDropped = Number.isSafeInteger(doc.dropped_count) ? doc.dropped_count : 0
+  return { ...doc, dropped_count: baseDropped + overflow.count }
 }
 
 export function writeClaudeNotifyStatus(pluginDataDir, status) {
@@ -759,17 +780,36 @@ export function enqueueWake({
   }
 
   const spoolDir = ensurePrivateDirectory(claudeNotifySpoolDir(pluginDataDir))
+  const ts = nowMs()
+  let droppedOverflow = 0
   try {
     const existing = readdirSync(spoolDir).filter(name => name.endsWith('.json')).sort()
     if (existing.length >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
       const toDrop = existing.slice(0, existing.length - CLAUDE_NOTIFY_SPOOL_MAX_FILES + 1)
       for (const name of toDrop) {
-        try { unlinkSync(join(spoolDir, name)) } catch { /* ignore */ }
+        try {
+          unlinkSync(join(spoolDir, name))
+          droppedOverflow += 1
+        } catch { /* ignore */ }
       }
     }
   } catch { /* ignore */ }
 
-  const ts = nowMs()
+  if (droppedOverflow > 0) {
+    // Record overflow out-of-band in `.drop` so claude-notify-status.json stays
+    // strictly single-writer under the drain lock (no lost-update race).
+    const dropBase = `overflow-${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
+    const dropTmp = join(spoolDir, `${dropBase}.tmp`)
+    const dropPath = join(spoolDir, `${dropBase}.drop`)
+    const dfd = openSync(dropTmp, EXCLUSIVE_FLAGS, 0o600)
+    try {
+      writeSync(dfd, `${JSON.stringify({ dropped: droppedOverflow })}\n`, 0, 'utf8')
+    } finally {
+      closeSync(dfd)
+    }
+    renameSync(dropTmp, dropPath)
+  }
+
   const baseName = `${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
   const tmpPath = join(spoolDir, `${baseName}.tmp`)
   const filePath = join(spoolDir, `${baseName}.json`)
@@ -794,7 +834,7 @@ export function enqueueWake({
     closeSync(fd)
   }
   renameSync(tmpPath, filePath)
-  return { ok: true, filePath, event: payload }
+  return { ok: true, filePath, event: payload, overflow_dropped: droppedOverflow }
 }
 
 function lockFingerprint(info, rawText) {
@@ -970,10 +1010,44 @@ function readSpoolEntries(spoolDir) {
   return entries
 }
 
-function unlinkSpoolEntries(entries) {
-  for (const entry of entries) {
-    try { unlinkSync(entry.filePath) } catch { /* ignore */ }
+function readOverflowDrops(spoolDir) {
+  if (!existsSync(spoolDir)) return { count: 0, files: [] }
+  let files = []
+  try {
+    files = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).sort()
+  } catch {
+    return { count: 0, files: [] }
   }
+  let count = 0
+  const filePaths = []
+  for (const name of files) {
+    const filePath = join(spoolDir, name)
+    try {
+      const info = lstatSync(filePath)
+      if (info.isSymbolicLink() || !info.isFile() || info.size > SPOOL_FILE_MAX_BYTES) {
+        try { unlinkSync(filePath) } catch { /* ignore */ }
+        continue
+      }
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+      const n = Number(parsed?.dropped)
+      count += Number.isSafeInteger(n) && n > 0 ? n : 1
+      filePaths.push(filePath)
+    } catch {
+      count += 1
+      filePaths.push(filePath)
+    }
+  }
+  return { count, files: filePaths }
+}
+
+function unlinkFilePaths(filePaths) {
+  for (const filePath of filePaths) {
+    try { unlinkSync(filePath) } catch { /* ignore */ }
+  }
+}
+
+function unlinkSpoolEntries(entries) {
+  unlinkFilePaths(entries.map(entry => entry.filePath))
 }
 
 function coalesceBatch(events, lastSeqByRoom) {
@@ -984,9 +1058,12 @@ function coalesceBatch(events, lastSeqByRoom) {
     const isBacklog = ev.event_kind === 'backlog' || seq === 0
     const lastSeen = Number.isSafeInteger(lastSeqByRoom[roomId]) ? lastSeqByRoom[roomId] : -1
     if (!isBacklog && seq > 0 && seq <= lastSeen) continue
+    const evRetry = Number.isSafeInteger(Number(ev.retry_count)) && Number(ev.retry_count) >= 0
+      ? Number(ev.retry_count)
+      : 0
     const key = isBacklog ? `${roomId}::backlog` : roomId
     const prev = byRoom.get(key)
-    if (!prev || seq >= prev.seq) {
+    if (!prev) {
       byRoom.set(key, {
         room_id: roomId,
         seq,
@@ -994,7 +1071,27 @@ function coalesceBatch(events, lastSeqByRoom) {
         from_address: sanitizeMetadataField(ev.from_address, 128) || 'unknown',
         trusted: ev.trusted === true,
         ...(typeof ev.scope === 'string' && ev.scope.length > 0 ? { scope: ev.scope } : {}),
+        retry_count: evRetry,
+        entry_count: 1,
       })
+    } else {
+      const nextRetry = Math.min(prev.retry_count, evRetry)
+      const nextCount = prev.entry_count + 1
+      if (seq >= prev.seq) {
+        byRoom.set(key, {
+          room_id: roomId,
+          seq,
+          event_kind: isBacklog ? 'backlog' : 'message',
+          from_address: sanitizeMetadataField(ev.from_address, 128) || 'unknown',
+          trusted: ev.trusted === true,
+          ...(typeof ev.scope === 'string' && ev.scope.length > 0 ? { scope: ev.scope } : {}),
+          retry_count: nextRetry,
+          entry_count: nextCount,
+        })
+      } else {
+        prev.retry_count = nextRetry
+        prev.entry_count = nextCount
+      }
     }
   }
   return [...byRoom.values()]
@@ -1099,19 +1196,46 @@ export async function drainSpool({
       for (let pass = 0; pass < 4; pass += 1) {
         touchDrainLock(lock.lockPath, nowMs)
         const entries = readSpoolEntries(spoolDir)
-        if (entries.length === 0) break
-
-        const status = readClaudeNotifyStatus(pluginDataDir) ?? {}
+        const status = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
+        const overflow = readOverflowDrops(spoolDir)
         const lastSeqByRoom = { ...(status.last_seq_by_room ?? {}) }
         const lastWakeByTarget = { ...(status.last_wake_by_target ?? {}) }
-        let droppedCount = Number.isSafeInteger(status.dropped_count) ? status.dropped_count : 0
+        let droppedCount = (Number.isSafeInteger(status.dropped_count) ? status.dropped_count : 0) + overflow.count
         const tsNow = nowMs()
         const hourlyTimestamps = (Array.isArray(status.hourly_timestamps) ? status.hourly_timestamps : [])
           .filter(ts => Number.isFinite(ts) && tsNow - ts < ONE_HOUR_MS)
 
+        if (entries.length === 0) {
+          if (overflow.count > 0) {
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(tsNow).toISOString(),
+              last_result: status.last_result ?? null,
+              dropped_count: droppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
+            unlinkFilePaths(overflow.files)
+          }
+          break
+        }
+
         const coalesced = coalesceBatch(entries.map(e => e.event), lastSeqByRoom)
         if (coalesced.length === 0) {
           unlinkSpoolEntries(entries)
+          if (overflow.count > 0) {
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(tsNow).toISOString(),
+              last_result: status.last_result ?? null,
+              dropped_count: droppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
+            unlinkFilePaths(overflow.files)
+          }
           lastOutcome = { ok: true, skipped: true, reason: 'deduped' }
           continue
         }
@@ -1131,6 +1255,7 @@ export async function drainSpool({
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
           })
+          unlinkFilePaths(overflow.files)
           // Leave spool files intact for the trailing-edge drain after cooldown!
           break
         }
@@ -1148,6 +1273,7 @@ export async function drainSpool({
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
           })
+          unlinkFilePaths(overflow.files)
           continue
         }
 
@@ -1239,14 +1365,18 @@ export async function drainSpool({
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
           })
+          unlinkFilePaths(overflow.files)
           continue
         }
 
-        const maxRetry = entries.reduce((max, entry) => Math.max(max, Number(entry.event?.retry_count) || 0), 0)
-        if (maxRetry < 1) {
-          // Persist one coalesced retry batch before unlinking old entries so transient
-          // failures never silently drop a wake; cap at 1 retry to avoid storms.
-          for (const item of coalesced) {
+        const retryable = coalesced.filter(item => item.retry_count < 1)
+        const exhausted = coalesced.filter(item => item.retry_count >= 1)
+        droppedCount += exhausted.reduce((sum, item) => sum + item.entry_count, 0)
+
+        if (retryable.length > 0) {
+          // Persist one coalesced retry batch per retryable room before unlinking old
+          // entries so transient failures never drop fresh events alongside an exhausted batch.
+          for (const item of retryable) {
             const base = `${String(finishedAt).padStart(15, '0')}-${process.pid}-${randomUUID()}`
             const tmpRetry = join(spoolDir, `${base}.tmp`)
             const finalRetry = join(spoolDir, `${base}.json`)
@@ -1257,7 +1387,7 @@ export async function drainSpool({
               from_address: item.from_address,
               trusted: item.trusted,
               ...(item.scope ? { scope: item.scope } : {}),
-              retry_count: maxRetry + 1,
+              retry_count: item.retry_count + 1,
               enqueued_at_ms: finishedAt,
             }
             const rfd = openSync(tmpRetry, EXCLUSIVE_FLAGS, 0o600)
@@ -1279,7 +1409,8 @@ export async function drainSpool({
             coalesced_count: coalesced.length,
             send_count: result.sendCount ?? null,
             deferred_retry: true,
-            retry_count: maxRetry + 1,
+            retry_count: 1,
+            retryable_count: retryable.length,
             dropped_count: droppedCount,
           }
           writeClaudeNotifyStatus(pluginDataDir, {
@@ -1291,10 +1422,10 @@ export async function drainSpool({
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
           })
+          unlinkFilePaths(overflow.files)
           break
         }
 
-        droppedCount += entries.length
         unlinkSpoolEntries(entries)
         lastOutcome = {
           ok: false,
@@ -1315,6 +1446,7 @@ export async function drainSpool({
           last_wake_by_target: lastWakeByTarget,
           last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
         })
+        unlinkFilePaths(overflow.files)
       }
     } finally {
       releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)

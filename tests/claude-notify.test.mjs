@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
@@ -20,6 +21,7 @@ import test from 'node:test'
 
 import {
   CLAUDE_NOTIFY_OWNERSHIP_MARKER,
+  CLAUDE_NOTIFY_SPOOL_MAX_FILES,
   NOTIFY_CONFIG_FILENAME,
 } from '../server/constants.mjs'
 import {
@@ -757,4 +759,92 @@ writeFileSync(${JSON.stringify(hookOut)}, JSON.stringify({
   await waitFor(() => existsSync(hookOut), 'notify-config.json hook fired')
   const poked = JSON.parse(readFileSync(hookOut, 'utf8'))
   assert.deepEqual(poked, { room: 'r-cfg', seq: '1' })
+})
+
+test('drainSpool partitions exhausted retries from fresh rooms and persists overflow dropped_count', async t => {
+  const dir = makeTempDir(t, 'cn-retry-overflow-')
+  const pluginData = join(dir, 'pdata')
+  mkdirSync(pluginData, { mode: 0o700 })
+  const spoolDir = claudeNotifySpoolDir(pluginData)
+  mkdirSync(spoolDir, { recursive: true, mode: 0o700 })
+
+  // 1. Mixed batch: one already-retried room (retry_count: 1) + one fresh room (retry_count: 0)
+  writeFileSync(join(spoolDir, '000000000001000-1-exhausted.json'), `${JSON.stringify({
+    room_id: 'r-exhausted',
+    seq: 10,
+    event_kind: 'message',
+    from_address: 'alice',
+    trusted: true,
+    retry_count: 1,
+    enqueued_at_ms: 1000,
+  })}\n`, { mode: 0o600 })
+  writeFileSync(join(spoolDir, '000000000001001-1-fresh.json'), `${JSON.stringify({
+    room_id: 'r-fresh',
+    seq: 20,
+    event_kind: 'message',
+    from_address: 'bob',
+    trusted: true,
+    enqueued_at_ms: 1001,
+  })}\n`, { mode: 0o600 })
+
+  let delayedMs = null
+  const mixedRes = await drainSpool({
+    pluginDataDir: pluginData,
+    listLiveSessions: () => [],
+    sendCliFn: async () => ({ ok: false, transport: 'cli', reason: 'transient_fail', durationMs: 5 }),
+    scheduleDelayedDrainFn: ms => { delayedMs = ms },
+    nowMs: () => 5000,
+  })
+  assert.equal(mixedRes.ok, false)
+  assert.equal(mixedRes.deferred_retry, true)
+  assert.equal(mixedRes.dropped_count, 1)
+  assert.equal(delayedMs, 5_000)
+
+  const remainingFiles = readdirSync(spoolDir).filter(name => name.endsWith('.json'))
+  assert.equal(remainingFiles.length, 1)
+  const reSpooled = JSON.parse(readFileSync(join(spoolDir, remainingFiles[0]), 'utf8'))
+  assert.equal(reSpooled.room_id, 'r-fresh')
+  assert.equal(reSpooled.seq, 20)
+  assert.equal(reSpooled.retry_count, 1)
+
+  // Clean up remaining fresh file and reset status before overflow test
+  unlinkSync(join(spoolDir, remainingFiles[0]))
+
+  // 2. Spool overflow: exceeding CLAUDE_NOTIFY_SPOOL_MAX_FILES records overflow in dropped_count
+  let clock = 10_000
+  const totalEnqueues = CLAUDE_NOTIFY_SPOOL_MAX_FILES + 3
+  for (let i = 1; i <= totalEnqueues; i += 1) {
+    const res = enqueueWake({
+      pluginDataDir: pluginData,
+      roomId: `r-over-${i % 5}`,
+      seq: i,
+      fromAddress: 'peer',
+      trusted: true,
+      nowMs: () => ++clock,
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.overflow_dropped, i > CLAUDE_NOTIFY_SPOOL_MAX_FILES ? 1 : 0)
+  }
+
+  // Visible immediately via readClaudeNotifyStatus (1 exhausted drop + 3 overflow drops = 4)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 4)
+  assert.equal(readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length, 3)
+
+  // Drain folds .drop markers into status cleanly and removes consumed .drop files
+  const drainRes = await drainSpool({
+    pluginDataDir: pluginData,
+    listLiveSessions: () => [{
+      scope: 's1',
+      session_name: 'alpha',
+      session_id: 'sid-1',
+      cwd: '/repo',
+      socket_path: '/tmp/fake.sock',
+      token: 'tok-1234',
+    }],
+    sendSocketFn: async () => ({ ok: true, transport: 'uds', durationMs: 2 }),
+    nowMs: () => 25_000,
+  })
+  assert.equal(drainRes.ok, true)
+  assert.equal(readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length, 0)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 4)
 })
