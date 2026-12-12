@@ -23,11 +23,13 @@ import { listLiveClaudeMessagingStates } from '../client/session-state.mjs'
 import { resolveNotifyConfig, verifyExecutable } from '../notification/tier3-notify.mjs'
 import {
   acquireDrainLock,
+  acquireSpoolLock,
   captureNonSecretEnvSnapshot,
   claudeNotifyConfigPath,
   claudeNotifyLockPath,
   claudeNotifySpoolDir,
   claudeNotifyStatusPath,
+  claudeNotifyUninstalledPath,
   claudeNotifyUninstallingPath,
   drainSpool,
   enqueueWake,
@@ -39,6 +41,7 @@ import {
   readClaudeNotifyConfig,
   readClaudeNotifyStatus,
   releaseDrainLock,
+  releaseSpoolLock,
   resolveClaudeBinary,
   sendViaClaudeCli,
   sendViaClaudeSocket,
@@ -207,45 +210,57 @@ export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.en
 
   ensurePrivateDirectory(resolvedPluginData)
 
-  const config = {
-    version: 1,
-    enabled: true,
-    ownership: CLAUDE_NOTIFY_OWNERSHIP_MARKER,
-    target: parsed.options['--target'] ?? null,
-    model,
-    effort,
-    permission_mode: permissionMode,
-    allow_autonomous_wake: allowAutonomousWake,
-    cooldown_ms: cooldownMs,
-    hourly_cap: hourlyCap,
-    claude_path: claudePath,
-    env_snapshot: captureNonSecretEnvSnapshot(env),
-    installed_at: new Date().toISOString(),
-  }
-  writeClaudeNotifyConfig(resolvedPluginData, config)
+  const installSpoolLock = acquireSpoolLock(resolvedPluginData)
+  try {
+    try {
+      const uninstalledPath = claudeNotifyUninstalledPath(resolvedPluginData)
+      if (existsSync(uninstalledPath)) unlinkSync(uninstalledPath)
+    } catch { /* ignore */ }
 
-  const argv = [nodePath, cliPath, 'claude-notify', 'enqueue', '--plugin-data', resolvedPluginData]
-  atomicWriteJson(existingNotify.path, {
-    ownership: CLAUDE_NOTIFY_OWNERSHIP_MARKER,
-    argv,
-  })
+    const config = {
+      version: 1,
+      enabled: true,
+      ownership: CLAUDE_NOTIFY_OWNERSHIP_MARKER,
+      target: parsed.options['--target'] ?? null,
+      model,
+      effort,
+      permission_mode: permissionMode,
+      allow_autonomous_wake: allowAutonomousWake,
+      cooldown_ms: cooldownMs,
+      hourly_cap: hourlyCap,
+      claude_path: claudePath,
+      env_snapshot: captureNonSecretEnvSnapshot(env),
+      installed_at: new Date().toISOString(),
+    }
+    writeClaudeNotifyConfig(resolvedPluginData, config)
 
-  return {
-    status: 'ok',
-    command: 'claude-notify install',
-    lines: [line({
-      ok: true,
+    const argv = [nodePath, cliPath, 'claude-notify', 'enqueue', '--plugin-data', resolvedPluginData]
+    atomicWriteJson(existingNotify.path, {
+      ownership: CLAUDE_NOTIFY_OWNERSHIP_MARKER,
+      argv,
+    })
+
+    return {
+      status: 'ok',
       command: 'claude-notify install',
-      target: config.target,
-      model: config.model,
-      effort: config.effort,
-      permission_mode: config.permission_mode,
-      allow_autonomous_wake: config.allow_autonomous_wake,
-      claude_path: config.claude_path,
-      notify_config_path: existingNotify.path,
-      claude_notify_config_path: claudeNotifyConfigPath(resolvedPluginData),
-      shadowed_by_env: typeof env?.AGENT_ROOM_NOTIFY_CMD === 'string' && env.AGENT_ROOM_NOTIFY_CMD.length > 0,
-    })],
+      lines: [line({
+        ok: true,
+        command: 'claude-notify install',
+        target: config.target,
+        model: config.model,
+        effort: config.effort,
+        permission_mode: config.permission_mode,
+        allow_autonomous_wake: config.allow_autonomous_wake,
+        claude_path: config.claude_path,
+        notify_config_path: existingNotify.path,
+        claude_notify_config_path: claudeNotifyConfigPath(resolvedPluginData),
+        shadowed_by_env: typeof env?.AGENT_ROOM_NOTIFY_CMD === 'string' && env.AGENT_ROOM_NOTIFY_CMD.length > 0,
+      })],
+    }
+  } finally {
+    if (installSpoolLock.acquired) {
+      releaseSpoolLock(installSpoolLock.lockPath, installSpoolLock.nonce, installSpoolLock.dev, installSpoolLock.ino)
+    }
   }
 }
 
@@ -283,10 +298,19 @@ export async function runClaudeNotifyUninstall(tokens, {
     removedConfig = true
   }
 
-  // 2. Signal any active drain / CLI worker to abort, then wait for its lock.
+  // 2. Persist uninstall tombstone (until next `install`) & signal active drain/CLI workers under spoolLock.
   const uninstallMarkerPath = claudeNotifyUninstallingPath(resolvedPluginData)
+  const uninstalledTombstonePath = claudeNotifyUninstalledPath(resolvedPluginData)
   if (existsSync(resolvedPluginData)) {
-    atomicWriteJson(uninstallMarkerPath, { uninstalling: true, pid: process.pid, at: Date.now() })
+    const tombstoneLock = acquireSpoolLock(resolvedPluginData)
+    try {
+      atomicWriteJson(uninstalledTombstonePath, { uninstalled: true, pid: process.pid, at: Date.now() })
+      atomicWriteJson(uninstallMarkerPath, { uninstalling: true, pid: process.pid, at: Date.now() })
+    } finally {
+      if (tombstoneLock.acquired) {
+        releaseSpoolLock(tombstoneLock.lockPath, tombstoneLock.nonce, tombstoneLock.dev, tombstoneLock.ino)
+      }
+    }
   }
 
   const deadline = Date.now() + waitMs
@@ -310,18 +334,25 @@ export async function runClaudeNotifyUninstall(tokens, {
     )
   }
 
-  // 3. Remove status, spool, and isolated cwd under the drain lock so active workers cannot race.
+  // 3. Remove status, spool, and isolated cwd under both drainLock and spoolLock.
   try {
-    for (const stalePath of [
-      claudeNotifyStatusPath(resolvedPluginData),
-    ]) {
-      try { if (existsSync(stalePath)) unlinkSync(stalePath) } catch { /* ignore */ }
-    }
-    for (const staleDir of [
-      claudeNotifySpoolDir(resolvedPluginData),
-      join(resolvedPluginData, 'claude-notify-cwd'),
-    ]) {
-      try { if (existsSync(staleDir)) rmSync(staleDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    const cleanupSpoolLock = acquireSpoolLock(resolvedPluginData)
+    try {
+      for (const stalePath of [
+        claudeNotifyStatusPath(resolvedPluginData),
+      ]) {
+        try { if (existsSync(stalePath)) unlinkSync(stalePath) } catch { /* ignore */ }
+      }
+      for (const staleDir of [
+        claudeNotifySpoolDir(resolvedPluginData),
+        join(resolvedPluginData, 'claude-notify-cwd'),
+      ]) {
+        try { if (existsSync(staleDir)) rmSync(staleDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    } finally {
+      if (cleanupSpoolLock.acquired) {
+        releaseSpoolLock(cleanupSpoolLock.lockPath, cleanupSpoolLock.nonce, cleanupSpoolLock.dev, cleanupSpoolLock.ino)
+      }
     }
   } finally {
     releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)

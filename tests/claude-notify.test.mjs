@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
@@ -17,7 +18,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 import {
@@ -38,6 +39,7 @@ import {
   captureNonSecretEnvSnapshot,
   claudeNotifySpoolDir,
   claudeNotifyStatusPath,
+  claudeNotifyUninstalledPath,
   claudeNotifyUninstallingPath,
   drainSpool,
   enqueueWake,
@@ -1164,4 +1166,112 @@ test('uninstall serializes on live drain lock, aborts in-flight worker, and prev
   assert.equal(existsSync(join(pluginData, 'claude-notify-cwd')), false)
   assert.equal(existsSync(join(pluginData, 'claude-notify.lock')), false)
   assert.equal(existsSync(claudeNotifyUninstallingPath(pluginData)), false)
+  assert.equal(existsSync(claudeNotifyUninstalledPath(pluginData)), true, 'persistent uninstall tombstone written')
+
+  // 3. Delayed enqueue AFTER uninstall returns (and uninstalling marker is gone) MUST stay blocked
+  const lateOut = new PassThrough()
+  const lateChunks = []
+  lateOut.on('data', c => lateChunks.push(c.toString('utf8')))
+  const lateCli = await runCli(['claude-notify', 'enqueue', '--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    output: lateOut,
+    errorOutput: new PassThrough(),
+    env: { ...process.env, AGENT_ROOM_ROOM_ID: 'r-late', AGENT_ROOM_SEQ: '7' },
+  })
+  assert.equal(lateCli.exitCode, 0)
+  assert.equal(JSON.parse(lateChunks.join('').trim()).skipped, true)
+  assert.equal(JSON.parse(lateChunks.join('').trim()).reason, 'uninstalled')
+  assert.equal(enqueueWake({ pluginDataDir: pluginData, roomId: 'r-late', seq: 8 }).reason, 'uninstalled')
+  assert.equal(existsSync(claudeNotifySpoolDir(pluginData)), false)
+  assert.equal(existsSync(claudeNotifyStatusPath(pluginData)), false)
+  assert.equal(existsSync(join(pluginData, 'claude-notify.lock')), false)
+
+  // Re-install clears tombstone and re-enables enqueue
+  await runCli(['claude-notify', 'install', '--target', 'alpha', '--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    env: process.env,
+  })
+  assert.equal(existsSync(claudeNotifyUninstalledPath(pluginData)), false)
+  assert.equal(enqueueWake({ pluginDataDir: pluginData, roomId: 'r-reinstalled', seq: 1 }).ok, true)
+})
+
+test('concurrent cross-process enqueueWake and mid-compaction crash recovery strictly enforce CLAUDE_NOTIFY_SPOOL_MAX_FILES', async t => {
+  // 1. Mid-compaction crash recovery: primary.drop + un-unlinked subsumed stale.drop + 62 .json = 64 files
+  const crashDir = makeTempDir(t, 'cn-compact-crash-')
+  const crashPd = join(crashDir, 'pdata')
+  const crashSpool = claudeNotifySpoolDir(crashPd)
+  mkdirSync(crashSpool, { recursive: true, mode: 0o700 })
+
+  for (let i = 1; i <= CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2; i += 1) {
+    writeFileSync(join(crashSpool, `${String(1000 + i).padStart(15, '0')}-1-${i}.json`), JSON.stringify({
+      room_id: 'r-crash',
+      seq: i,
+      event_kind: 'message',
+      from_address: 'alice',
+      trusted: true,
+    }) + '\n', { mode: 0o600 })
+  }
+  writeFileSync(join(crashSpool, '000000000000100-1-primary.drop'), JSON.stringify({
+    dropped: 5,
+    subsumed: ['000000000000200-1-stale.drop'],
+  }) + '\n', { mode: 0o600 })
+  writeFileSync(join(crashSpool, '000000000000200-1-stale.drop'), JSON.stringify({ dropped: 1 }) + '\n', { mode: 0o600 })
+
+  // Un-unlinked subsumed marker is NOT double-counted
+  assert.equal(readClaudeNotifyStatus(crashPd).dropped_count, 5)
+
+  // Next enqueue cleans stale.drop and stays strictly <= CLAUDE_NOTIFY_SPOOL_MAX_FILES (64)
+  enqueueWake({ pluginDataDir: crashPd, roomId: 'r-crash', seq: 999, fromAddress: 'alice', trusted: true, nowMs: () => 50_000 })
+  let namesAfter1 = readdirSync(crashSpool)
+  assert.equal(existsSync(join(crashSpool, '000000000000200-1-stale.drop')), false)
+  assert.equal(namesAfter1.filter(n => n.endsWith('.drop')).length, 1)
+  assert.equal(namesAfter1.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true)
+  assert.equal(readClaudeNotifyStatus(crashPd).dropped_count, 5)
+
+  // Next enqueue triggers overflow while keeping total <= 64 and dropped_count exact (6)
+  enqueueWake({ pluginDataDir: crashPd, roomId: 'r-crash', seq: 1000, fromAddress: 'alice', trusted: true, nowMs: () => 50_001 })
+  namesAfter1 = readdirSync(crashSpool)
+  assert.equal(namesAfter1.filter(n => n.endsWith('.drop')).length, 1)
+  assert.equal(namesAfter1.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true)
+  assert.equal(readClaudeNotifyStatus(crashPd).dropped_count, 6)
+
+  // 2. Concurrent multi-process enqueueWake burst past CLAUDE_NOTIFY_SPOOL_MAX_FILES
+  const procDir = makeTempDir(t, 'cn-multi-enqueue-')
+  const procPd = join(procDir, 'pdata')
+  mkdirSync(procPd, { mode: 0o700 })
+  const modUrl = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), '..', 'server', 'notification', 'claude-notify.mjs')).href
+  const workers = 6
+  const perWorker = 16
+  const workerScript = `
+    import { enqueueWake } from ${JSON.stringify(modUrl)};
+    const pd = process.env.PD;
+    const wid = Number(process.env.WID);
+    for (let i = 1; i <= ${perWorker}; i += 1) {
+      const r = enqueueWake({ pluginDataDir: pd, roomId: 'r-' + (i % 4), seq: wid * 100 + i, fromAddress: 'peer', trusted: true });
+      if (!r.ok) throw new Error('enqueue failed: ' + JSON.stringify(r));
+    }
+  `
+  await Promise.all(Array.from({ length: workers }, (_, w) => new Promise((resolveChild, rejectChild) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+      env: { ...process.env, PD: procPd, WID: String(w + 1) },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.on('data', c => { stderr += c.toString('utf8') })
+    child.on('error', rejectChild)
+    child.on('close', code => {
+      if (code === 0) resolveChild()
+      else rejectChild(new Error(`worker ${w} exited ${code}: ${stderr}`))
+    })
+  })))
+
+  const procSpool = claudeNotifySpoolDir(procPd)
+  const procNames = readdirSync(procSpool)
+  const procJson = procNames.filter(n => n.endsWith('.json'))
+  const procDrop = procNames.filter(n => n.endsWith('.drop'))
+  assert.equal(procNames.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true, `total files ${procNames.length} exceeded cap`)
+  assert.equal(procDrop.length, 1, 'concurrent overflow must compact into 1 .drop file')
+  assert.equal(readClaudeNotifyStatus(procPd).dropped_count, (workers * perWorker) - procJson.length)
 })

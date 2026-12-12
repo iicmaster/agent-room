@@ -795,9 +795,14 @@ export function claudeNotifyUninstallingPath(pluginDataDir) {
   return join(pluginDataDir, 'claude-notify.uninstalling')
 }
 
+export function claudeNotifyUninstalledPath(pluginDataDir) {
+  return join(pluginDataDir, 'claude-notify.uninstalled')
+}
+
 function isUninstallRequested(pluginDataDir, { hadConfig = false } = {}) {
   if (!pluginDataDir) return false
   if (existsSync(claudeNotifyUninstallingPath(pluginDataDir))) return true
+  if (existsSync(claudeNotifyUninstalledPath(pluginDataDir))) return true
   if (hadConfig && !existsSync(claudeNotifyConfigPath(pluginDataDir))) return true
   return readClaudeNotifyConfig(pluginDataDir)?.enabled === false
 }
@@ -903,6 +908,10 @@ export function claudeNotifyLockPath(pluginDataDir) {
   return join(pluginDataDir, CLAUDE_NOTIFY_LOCK_FILENAME)
 }
 
+export function claudeNotifySpoolLockPath(pluginDataDir) {
+  return join(pluginDataDir, 'claude-notify-spool.lock')
+}
+
 function parseStrictPositiveInt(raw) {
   if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw > 0 ? raw : null
   if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
@@ -932,84 +941,91 @@ export function enqueueWake({
   if (!pluginDataDir) {
     return { ok: false, reason: 'missing_plugin_data' }
   }
-  const config = readClaudeNotifyConfig(pluginDataDir)
-  if (config?.enabled === false || isUninstallRequested(pluginDataDir)) {
-    return { ok: true, skipped: true, reason: config?.enabled === false ? 'disabled_by_config' : 'uninstalling' }
+  const sLock = acquireSpoolLock(pluginDataDir, { nowMs })
+  if (!sLock.acquired) {
+    return { ok: false, reason: 'spool_lock_busy' }
   }
 
-  const spoolDir = ensurePrivateDirectory(claudeNotifySpoolDir(pluginDataDir))
-  const ts = nowMs()
-  let droppedOverflow = 0
   try {
-    const allFiles = readdirSync(spoolDir)
-    const dropFiles = allFiles.filter(name => name.endsWith('.drop')).sort()
-    if (dropFiles.length >= 2) {
-      compactOverflowDrops(spoolDir, ts)
+    const config = readClaudeNotifyConfig(pluginDataDir)
+    if (config?.enabled === false || isUninstallRequested(pluginDataDir)) {
+      return { ok: true, skipped: true, reason: config?.enabled === false ? 'disabled_by_config' : 'uninstalled' }
     }
-    const jsonFiles = allFiles.filter(name => name.endsWith('.json')).sort()
-    const activeDropCount = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length
-    if (jsonFiles.length + activeDropCount >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
-      // Reserve 1 compacted `.drop` slot + 1 slot for the incoming `.json` entry so
-      // total `.json` + `.drop` files in spoolDir stays <= CLAUDE_NOTIFY_SPOOL_MAX_FILES.
-      const keepJson = Math.max(0, CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2)
-      const toDrop = jsonFiles.slice(0, Math.max(1, jsonFiles.length - keepJson))
-      for (const name of toDrop) {
-        const srcPath = join(spoolDir, name)
-        const dropPath = join(spoolDir, name.replace(/\.json$/, '.drop'))
-        try {
-          renameSync(srcPath, dropPath)
-          droppedOverflow += 1
-        } catch { /* ignore */ }
-      }
-      if (droppedOverflow > 0) {
+
+    const spoolDir = ensurePrivateDirectory(claudeNotifySpoolDir(pluginDataDir))
+    const ts = nowMs()
+    let droppedOverflow = 0
+    try {
+      // Recover any already-subsumed `.drop` files left by an interrupted compaction first.
+      cleanupSubsumedDrops(spoolDir)
+      const allFiles = readdirSync(spoolDir)
+      if (allFiles.filter(name => name.endsWith('.drop')).length >= 2) {
         compactOverflowDrops(spoolDir, ts)
       }
+      const postRecoverFiles = readdirSync(spoolDir)
+      const jsonFiles = postRecoverFiles.filter(name => name.endsWith('.json')).sort()
+      const activeDropCount = postRecoverFiles.filter(name => name.endsWith('.drop')).length
+      if (jsonFiles.length + activeDropCount >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
+        // Reserve 1 compacted `.drop` slot + 1 incoming `.json` slot so total `.json` + `.drop`
+        // NEVER exceeds CLAUDE_NOTIFY_SPOOL_MAX_FILES across concurrent writers or crashes.
+        const keepJson = Math.max(0, CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2)
+        const toDrop = jsonFiles.slice(0, Math.max(1, jsonFiles.length - keepJson))
+        for (const name of toDrop) {
+          const srcPath = join(spoolDir, name)
+          const dropPath = join(spoolDir, name.replace(/\.json$/, '.drop'))
+          try {
+            renameSync(srcPath, dropPath)
+            droppedOverflow += 1
+          } catch { /* ignore */ }
+        }
+        compactOverflowDrops(spoolDir, ts)
+      }
+    } catch { /* ignore */ }
+
+    const baseName = `${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
+    const tmpPath = join(spoolDir, `${baseName}.tmp`)
+    const filePath = join(spoolDir, `${baseName}.json`)
+    const parsedSeq = parseStrictPositiveInt(seq)
+    const effectiveScope = typeof scope === 'string' && scope.length > 0
+      ? scope
+      : (typeof env?.AGENT_ROOM_SESSION_SCOPE === 'string' && env.AGENT_ROOM_SESSION_SCOPE.length > 0 ? env.AGENT_ROOM_SESSION_SCOPE : null)
+
+    const payload = {
+      room_id: sanitizeMetadataField(roomId, 128) || 'unknown',
+      seq: parsedSeq ?? 0,
+      event_kind: parsedSeq === null ? 'backlog' : 'message',
+      from_address: sanitizeMetadataField(fromAddress, 128) || 'unknown',
+      trusted: parsedSeq === null ? false : (trusted === true || trusted === 'true'),
+      ...(effectiveScope ? { scope: sanitizeMetadataField(effectiveScope, 64) } : {}),
+      enqueued_at_ms: ts,
     }
-  } catch { /* ignore */ }
-
-  const baseName = `${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
-  const tmpPath = join(spoolDir, `${baseName}.tmp`)
-  const filePath = join(spoolDir, `${baseName}.json`)
-  const parsedSeq = parseStrictPositiveInt(seq)
-  const effectiveScope = typeof scope === 'string' && scope.length > 0
-    ? scope
-    : (typeof env?.AGENT_ROOM_SESSION_SCOPE === 'string' && env.AGENT_ROOM_SESSION_SCOPE.length > 0 ? env.AGENT_ROOM_SESSION_SCOPE : null)
-
-  const payload = {
-    room_id: sanitizeMetadataField(roomId, 128) || 'unknown',
-    seq: parsedSeq ?? 0,
-    event_kind: parsedSeq === null ? 'backlog' : 'message',
-    from_address: sanitizeMetadataField(fromAddress, 128) || 'unknown',
-    trusted: parsedSeq === null ? false : (trusted === true || trusted === 'true'),
-    ...(effectiveScope ? { scope: sanitizeMetadataField(effectiveScope, 64) } : {}),
-    enqueued_at_ms: ts,
-  }
-  const fd = openSync(tmpPath, EXCLUSIVE_FLAGS, 0o600)
-  try {
-    writeSync(fd, `${JSON.stringify(payload)}\n`, 0, 'utf8')
+    const fd = openSync(tmpPath, EXCLUSIVE_FLAGS, 0o600)
+    try {
+      writeSync(fd, `${JSON.stringify(payload)}\n`, 0, 'utf8')
+    } finally {
+      closeSync(fd)
+    }
+    renameSync(tmpPath, filePath)
+    return { ok: true, filePath, event: payload, overflow_dropped: droppedOverflow }
   } finally {
-    closeSync(fd)
+    releaseSpoolLock(sLock.lockPath, sLock.nonce, sLock.dev, sLock.ino)
   }
-  renameSync(tmpPath, filePath)
-  return { ok: true, filePath, event: payload, overflow_dropped: droppedOverflow }
 }
 
 function lockFingerprint(info, rawText) {
   return createHash('sha256').update(`${info.dev}:${info.ino}:${rawText}`).digest('hex')
 }
 
-/**
- * Atomic single-flight lock via temp file + `linkSync`, with serialized
- * `sha256(dev:ino:raw)` stale-reclaim guard so concurrent reclaimers never
- * move a replacement lock.
- */
-export function acquireDrainLock(pluginDataDir, {
+function sleepSyncMs(ms) {
+  const sab = new SharedArrayBuffer(4)
+  Atomics.wait(new Int32Array(sab), 0, 0, Math.max(1, ms))
+}
+
+function acquireLockAtPath(lockPath, {
   staleMs = CLAUDE_NOTIFY_LOCK_STALE_MS,
   nowMs = () => Date.now(),
   alive = isPidAlive,
 } = {}) {
-  ensurePrivateDirectory(pluginDataDir)
-  const lockPath = claudeNotifyLockPath(pluginDataDir)
   const reclaimGuardPath = `${lockPath}.reclaim`
   const nonce = randomUUID()
   const lockJson = `${JSON.stringify({ pid: process.pid, nonce, started_at_ms: nowMs() })}\n`
@@ -1108,7 +1124,7 @@ export function touchDrainLock(lockPath, nowMs = () => Date.now()) {
   } catch { /* ignore */ }
 }
 
-export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
+function releaseLockAtPath(lockPath, nonce, dev = null, ino = null) {
   if (!lockPath || !nonce) return false
   const reclaimGuardPath = `${lockPath}.reclaim`
   let guardHeld = false
@@ -1138,6 +1154,49 @@ export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
   } finally {
     try { unlinkSync(reclaimGuardPath) } catch { /* ignore */ }
   }
+}
+
+/**
+ * Atomic single-flight drain lock via temp file + `linkSync`, with serialized
+ * `sha256(dev:ino:raw)` stale-reclaim guard.
+ */
+export function acquireDrainLock(pluginDataDir, {
+  staleMs = CLAUDE_NOTIFY_LOCK_STALE_MS,
+  nowMs = () => Date.now(),
+  alive = isPidAlive,
+} = {}) {
+  ensurePrivateDirectory(pluginDataDir)
+  return acquireLockAtPath(claudeNotifyLockPath(pluginDataDir), { staleMs, nowMs, alive })
+}
+
+export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
+  return releaseLockAtPath(lockPath, nonce, dev, ino)
+}
+
+/**
+ * Short-lived lock serializing spool mutations (`enqueueWake`, overflow compaction,
+ * `drainSpool` commits, and `uninstall` cleanup) across concurrent processes.
+ */
+export function acquireSpoolLock(pluginDataDir, {
+  waitMs = 400,
+  staleMs = CLAUDE_NOTIFY_LOCK_STALE_MS,
+  nowMs = () => Date.now(),
+  alive = isPidAlive,
+} = {}) {
+  if (!pluginDataDir) return { acquired: false, lockPath: null, nonce: null }
+  ensurePrivateDirectory(pluginDataDir)
+  const lockPath = claudeNotifySpoolLockPath(pluginDataDir)
+  let lock = acquireLockAtPath(lockPath, { staleMs, nowMs, alive })
+  const deadline = Date.now() + Math.max(0, waitMs)
+  while (!lock.acquired && Date.now() < deadline) {
+    sleepSyncMs(5)
+    lock = acquireLockAtPath(lockPath, { staleMs, nowMs, alive })
+  }
+  return lock
+}
+
+export function releaseSpoolLock(lockPath, nonce, dev = null, ino = null) {
+  return releaseLockAtPath(lockPath, nonce, dev, ino)
 }
 
 // --- Coalescing drainer + loop guard + hybrid routing ------------------------
@@ -1202,29 +1261,45 @@ function readOverflowDrops(spoolDir) {
     }
   }
   let count = 0
+  const subsumedPaths = []
   for (const rec of records) {
-    if (!subsumed.has(rec.name)) count += rec.count
+    if (subsumed.has(rec.name)) {
+      subsumedPaths.push(join(spoolDir, rec.name))
+    } else {
+      count += rec.count
+    }
   }
-  return { count, files: filePaths }
+  return { count, files: filePaths, subsumedFiles: subsumedPaths }
+}
+
+function cleanupSubsumedDrops(spoolDir) {
+  const { subsumedFiles } = readOverflowDrops(spoolDir)
+  if (subsumedFiles.length > 0) {
+    unlinkFilePaths(subsumedFiles)
+  }
 }
 
 function compactOverflowDrops(spoolDir, ts) {
+  cleanupSubsumedDrops(spoolDir)
   const current = readOverflowDrops(spoolDir)
   if (current.files.length < 2) return
-  const aggName = `agg-${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}.drop`
-  const aggTmp = join(spoolDir, `${aggName}.tmp`)
-  const aggPath = join(spoolDir, aggName)
+  // Overwrite primaryDropPath in place atomically (+0 files) and mark sibling `.drop`
+  // files as subsumed so total `.json` + `.drop` files never exceeds CLAUDE_NOTIFY_SPOOL_MAX_FILES
+  // even if the process crashes before unlinking the sibling files.
+  const primaryDropPath = current.files[0]
+  const others = current.files.slice(1)
+  const aggTmp = join(spoolDir, `agg-${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}.tmp`)
   const fd = openSync(aggTmp, EXCLUSIVE_FLAGS, 0o600)
   try {
     writeSync(fd, `${JSON.stringify({
       dropped: current.count,
-      subsumed: current.files.map(filePath => basename(filePath)),
+      subsumed: others.map(filePath => basename(filePath)),
     })}\n`, 0, 'utf8')
   } finally {
     closeSync(fd)
   }
-  renameSync(aggTmp, aggPath)
-  unlinkFilePaths(current.files)
+  renameSync(aggTmp, primaryDropPath)
+  unlinkFilePaths(others)
 }
 
 function unlinkFilePaths(filePaths) {
@@ -1382,53 +1457,91 @@ export async function drainSpool({
         ? effectiveConfig.hourly_cap
         : CLAUDE_NOTIFY_HOURLY_CAP
 
+      const commitUnderSpoolLock = (extraDrops, onCommit) => {
+        const sLock = acquireSpoolLock(pluginDataDir, { nowMs, alive })
+        if (!sLock.acquired) {
+          uninstalledAbort = isUninstallRequested(pluginDataDir, { hadConfig })
+          return false
+        }
+        try {
+          if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+            uninstalledAbort = true
+            return false
+          }
+          const statusNow = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
+          const overflowNow = readOverflowDrops(spoolDir)
+          const baseDroppedNow = Number.isSafeInteger(statusNow.dropped_count) ? statusNow.dropped_count : 0
+          const finalDroppedCount = baseDroppedNow + overflowNow.count + extraDrops
+          onCommit({ statusNow, overflowNow, finalDroppedCount })
+          unlinkFilePaths(overflowNow.files)
+          return true
+        } finally {
+          releaseSpoolLock(sLock.lockPath, sLock.nonce, sLock.dev, sLock.ino)
+        }
+      }
+
       for (let pass = 0; pass < 4; pass += 1) {
         if (isUninstallRequested(pluginDataDir, { hadConfig })) {
           uninstalledAbort = true
           break
         }
         touchDrainLock(lock.lockPath, nowMs)
-        const entries = readSpoolEntries(spoolDir)
+        const sReadLock = acquireSpoolLock(pluginDataDir, { nowMs, alive })
+        let entries = []
+        if (sReadLock.acquired) {
+          try {
+            if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+              uninstalledAbort = true
+              break
+            }
+            entries = readSpoolEntries(spoolDir)
+          } finally {
+            releaseSpoolLock(sReadLock.lockPath, sReadLock.nonce, sReadLock.dev, sReadLock.ino)
+          }
+        } else {
+          entries = readSpoolEntries(spoolDir)
+        }
         const status = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
-        const overflow = readOverflowDrops(spoolDir)
         const lastSeqByRoom = { ...(status.last_seq_by_room ?? {}) }
         const lastWakeByTarget = { ...(status.last_wake_by_target ?? {}) }
-        let droppedCount = (Number.isSafeInteger(status.dropped_count) ? status.dropped_count : 0) + overflow.count
         const tsNow = nowMs()
         const hourlyTimestamps = (Array.isArray(status.hourly_timestamps) ? status.hourly_timestamps : [])
           .filter(ts => Number.isFinite(ts) && tsNow - ts < ONE_HOUR_MS)
 
         if (entries.length === 0) {
-          if (overflow.count > 0) {
-            writeClaudeNotifyStatus(pluginDataDir, {
-              version: 1,
-              updated_at: new Date(tsNow).toISOString(),
-              last_result: status.last_result ?? null,
-              dropped_count: droppedCount,
-              hourly_timestamps: hourlyTimestamps,
-              last_wake_by_target: lastWakeByTarget,
-              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
-            })
-            unlinkFilePaths(overflow.files)
-          }
+          commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount }) => {
+            if (overflowNow.count > 0) {
+              writeClaudeNotifyStatus(pluginDataDir, {
+                version: 1,
+                updated_at: new Date(tsNow).toISOString(),
+                last_result: statusNow.last_result ?? null,
+                dropped_count: finalDroppedCount,
+                hourly_timestamps: hourlyTimestamps,
+                last_wake_by_target: lastWakeByTarget,
+                last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              })
+            }
+          })
           break
         }
 
         const coalesced = coalesceBatch(entries.map(e => e.event), lastSeqByRoom)
         if (coalesced.length === 0) {
-          unlinkSpoolEntries(entries)
-          if (overflow.count > 0) {
-            writeClaudeNotifyStatus(pluginDataDir, {
-              version: 1,
-              updated_at: new Date(tsNow).toISOString(),
-              last_result: status.last_result ?? null,
-              dropped_count: droppedCount,
-              hourly_timestamps: hourlyTimestamps,
-              last_wake_by_target: lastWakeByTarget,
-              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
-            })
-            unlinkFilePaths(overflow.files)
-          }
+          commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount }) => {
+            unlinkSpoolEntries(entries)
+            if (overflowNow.count > 0) {
+              writeClaudeNotifyStatus(pluginDataDir, {
+                version: 1,
+                updated_at: new Date(tsNow).toISOString(),
+                last_result: statusNow.last_result ?? null,
+                dropped_count: finalDroppedCount,
+                hourly_timestamps: hourlyTimestamps,
+                last_wake_by_target: lastWakeByTarget,
+                last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              })
+            }
+          })
+          if (uninstalledAbort) break
           lastOutcome = { ok: true, skipped: true, reason: 'deduped' }
           continue
         }
@@ -1439,34 +1552,36 @@ export async function drainSpool({
           const remainingMs = Math.max(50, cooldownMs - (tsNow - lastTargetWake))
           deferredDelayMs = remainingMs
           lastOutcome = { ok: true, skipped: true, reason: 'cooldown_active', deferred_ms: remainingMs }
-          writeClaudeNotifyStatus(pluginDataDir, {
-            version: 1,
-            updated_at: new Date(tsNow).toISOString(),
-            last_result: { ok: true, skipped: true, reason: 'cooldown_active', coalesced_count: coalesced.length, deferred_ms: remainingMs },
-            dropped_count: droppedCount,
-            hourly_timestamps: hourlyTimestamps,
-            last_wake_by_target: lastWakeByTarget,
-            last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+          commitUnderSpoolLock(0, ({ finalDroppedCount }) => {
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(tsNow).toISOString(),
+              last_result: { ok: true, skipped: true, reason: 'cooldown_active', coalesced_count: coalesced.length, deferred_ms: remainingMs },
+              dropped_count: finalDroppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
           })
-          unlinkFilePaths(overflow.files)
           // Leave spool files intact for the trailing-edge drain after cooldown!
           break
         }
 
         if (hourlyTimestamps.length >= hourlyCap) {
-          droppedCount += entries.length
-          unlinkSpoolEntries(entries)
-          lastOutcome = { ok: true, skipped: true, reason: 'hourly_cap_reached', dropped_count: droppedCount }
-          writeClaudeNotifyStatus(pluginDataDir, {
-            version: 1,
-            updated_at: new Date(tsNow).toISOString(),
-            last_result: { ok: true, skipped: true, reason: 'hourly_cap_reached', coalesced_count: coalesced.length },
-            dropped_count: droppedCount,
-            hourly_timestamps: hourlyTimestamps,
-            last_wake_by_target: lastWakeByTarget,
-            last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+          commitUnderSpoolLock(entries.length, ({ finalDroppedCount }) => {
+            unlinkSpoolEntries(entries)
+            lastOutcome = { ok: true, skipped: true, reason: 'hourly_cap_reached', dropped_count: finalDroppedCount }
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(tsNow).toISOString(),
+              last_result: { ok: true, skipped: true, reason: 'hourly_cap_reached', coalesced_count: coalesced.length },
+              dropped_count: finalDroppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
           })
-          unlinkFilePaths(overflow.files)
+          if (uninstalledAbort) break
           continue
         }
 
@@ -1546,69 +1661,101 @@ export async function drainSpool({
 
         const finishedAt = nowMs()
         if (result.ok) {
-          unlinkSpoolEntries(entries)
-          deliveredCount += 1
-          hourlyTimestamps.push(finishedAt)
-          lastWakeByTarget[targetKey] = finishedAt
-          for (const item of coalesced) {
-            if (item.seq > 0 && item.seq > (lastSeqByRoom[item.room_id] ?? -1)) {
-              lastSeqByRoom[item.room_id] = item.seq
+          commitUnderSpoolLock(0, ({ finalDroppedCount }) => {
+            unlinkSpoolEntries(entries)
+            deliveredCount += 1
+            hourlyTimestamps.push(finishedAt)
+            lastWakeByTarget[targetKey] = finishedAt
+            for (const item of coalesced) {
+              if (item.seq > 0 && item.seq > (lastSeqByRoom[item.room_id] ?? -1)) {
+                lastSeqByRoom[item.room_id] = item.seq
+              }
             }
-          }
-          lastOutcome = {
-            ok: true,
-            transport: result.transport,
-            reason: null,
-            uds_fallback_reason: result.uds_fallback_reason ?? null,
-            duration_ms: result.durationMs ?? 0,
-            coalesced_count: coalesced.length,
-            send_count: result.sendCount ?? null,
-          }
-          writeClaudeNotifyStatus(pluginDataDir, {
-            version: 1,
-            updated_at: new Date(finishedAt).toISOString(),
-            last_result: lastOutcome,
-            dropped_count: droppedCount,
-            hourly_timestamps: hourlyTimestamps,
-            last_wake_by_target: lastWakeByTarget,
-            last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            lastOutcome = {
+              ok: true,
+              transport: result.transport,
+              reason: null,
+              uds_fallback_reason: result.uds_fallback_reason ?? null,
+              duration_ms: result.durationMs ?? 0,
+              coalesced_count: coalesced.length,
+              send_count: result.sendCount ?? null,
+            }
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(finishedAt).toISOString(),
+              last_result: lastOutcome,
+              dropped_count: finalDroppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
           })
-          unlinkFilePaths(overflow.files)
+          if (uninstalledAbort) break
           continue
         }
 
         const nonRetryable = NON_RETRYABLE_DELIVERY_REASONS.has(result.reason)
         const retryable = nonRetryable ? [] : coalesced.filter(item => item.retry_count < 1)
         const exhausted = nonRetryable ? coalesced : coalesced.filter(item => item.retry_count >= 1)
-        droppedCount += exhausted.reduce((sum, item) => sum + item.entry_count, 0)
+        const extraDrops = exhausted.reduce((sum, item) => sum + item.entry_count, 0)
 
         if (retryable.length > 0) {
           // Persist one coalesced retry batch per retryable room before unlinking old
           // entries so transient failures never drop fresh events alongside an exhausted batch.
-          for (const item of retryable) {
-            const base = `${String(finishedAt).padStart(15, '0')}-${process.pid}-${randomUUID()}`
-            const tmpRetry = join(spoolDir, `${base}.tmp`)
-            const finalRetry = join(spoolDir, `${base}.json`)
-            const retryPayload = {
-              room_id: item.room_id,
-              seq: item.seq,
-              event_kind: item.event_kind,
-              from_address: item.from_address,
-              trusted: item.trusted,
-              ...(item.scope ? { scope: item.scope } : {}),
-              retry_count: item.retry_count + 1,
-              enqueued_at_ms: finishedAt,
+          commitUnderSpoolLock(extraDrops, ({ finalDroppedCount }) => {
+            for (const item of retryable) {
+              const base = `${String(finishedAt).padStart(15, '0')}-${process.pid}-${randomUUID()}`
+              const tmpRetry = join(spoolDir, `${base}.tmp`)
+              const finalRetry = join(spoolDir, `${base}.json`)
+              const retryPayload = {
+                room_id: item.room_id,
+                seq: item.seq,
+                event_kind: item.event_kind,
+                from_address: item.from_address,
+                trusted: item.trusted,
+                ...(item.scope ? { scope: item.scope } : {}),
+                retry_count: item.retry_count + 1,
+                enqueued_at_ms: finishedAt,
+              }
+              const rfd = openSync(tmpRetry, EXCLUSIVE_FLAGS, 0o600)
+              try {
+                writeSync(rfd, `${JSON.stringify(retryPayload)}\n`, 0, 'utf8')
+              } finally {
+                closeSync(rfd)
+              }
+              renameSync(tmpRetry, finalRetry)
             }
-            const rfd = openSync(tmpRetry, EXCLUSIVE_FLAGS, 0o600)
-            try {
-              writeSync(rfd, `${JSON.stringify(retryPayload)}\n`, 0, 'utf8')
-            } finally {
-              closeSync(rfd)
+            unlinkSpoolEntries(entries)
+            deferredDelayMs = 5_000
+            lastOutcome = {
+              ok: false,
+              transport: result.transport,
+              reason: result.reason ?? 'delivery_failed',
+              uds_fallback_reason: result.uds_fallback_reason ?? null,
+              duration_ms: result.durationMs ?? 0,
+              coalesced_count: coalesced.length,
+              send_count: result.sendCount ?? null,
+              deferred_retry: true,
+              retry_count: 1,
+              retryable_count: retryable.length,
+              dropped_count: finalDroppedCount,
             }
-            renameSync(tmpRetry, finalRetry)
-          }
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(finishedAt).toISOString(),
+              last_result: lastOutcome,
+              dropped_count: finalDroppedCount,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            })
+          })
+          if (uninstalledAbort) break
+          break
+        }
+
+        commitUnderSpoolLock(extraDrops, ({ finalDroppedCount }) => {
           unlinkSpoolEntries(entries)
-          deferredDelayMs = 5_000
           lastOutcome = {
             ok: false,
             transport: result.transport,
@@ -1617,45 +1764,19 @@ export async function drainSpool({
             duration_ms: result.durationMs ?? 0,
             coalesced_count: coalesced.length,
             send_count: result.sendCount ?? null,
-            deferred_retry: true,
-            retry_count: 1,
-            retryable_count: retryable.length,
-            dropped_count: droppedCount,
+            dropped_count: finalDroppedCount,
           }
           writeClaudeNotifyStatus(pluginDataDir, {
             version: 1,
             updated_at: new Date(finishedAt).toISOString(),
             last_result: lastOutcome,
-            dropped_count: droppedCount,
+            dropped_count: finalDroppedCount,
             hourly_timestamps: hourlyTimestamps,
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
           })
-          unlinkFilePaths(overflow.files)
-          break
-        }
-
-        unlinkSpoolEntries(entries)
-        lastOutcome = {
-          ok: false,
-          transport: result.transport,
-          reason: result.reason ?? 'delivery_failed',
-          uds_fallback_reason: result.uds_fallback_reason ?? null,
-          duration_ms: result.durationMs ?? 0,
-          coalesced_count: coalesced.length,
-          send_count: result.sendCount ?? null,
-          dropped_count: droppedCount,
-        }
-        writeClaudeNotifyStatus(pluginDataDir, {
-          version: 1,
-          updated_at: new Date(finishedAt).toISOString(),
-          last_result: lastOutcome,
-          dropped_count: droppedCount,
-          hourly_timestamps: hourlyTimestamps,
-          last_wake_by_target: lastWakeByTarget,
-          last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
         })
-        unlinkFilePaths(overflow.files)
+        if (uninstalledAbort) break
       }
     } finally {
       releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)
