@@ -420,12 +420,19 @@ export async function runClaudeNotifySend(tokens, {
     if (!claudePath) {
       return refusal('send', udsReason || 'claude_binary_missing', 'no live UDS socket matched and claude binary was not found')
     }
+    const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
+    const expectedCandidates = target
+      ? [target]
+      : (socketMatch.matched
+        ? [socketMatch.matched.session_name, socketMatch.matched.session_id].filter(Boolean)
+        : [])
     const cliResult = await sendCliFn({
       claudePath,
       pluginDataDir: effectiveDir,
       model: parsed.options['--model'] ?? config.model ?? CLAUDE_NOTIFY_DEFAULT_MODEL,
       effort: config.effort ?? CLAUDE_NOTIFY_DEFAULT_EFFORT,
-      target,
+      target: boundTarget,
+      expectedTarget: expectedCandidates.length > 0 ? expectedCandidates : boundTarget,
       wakeText,
       permissionMode: config.permission_mode ?? null,
       allowAutonomousWake: config.allow_autonomous_wake === true,

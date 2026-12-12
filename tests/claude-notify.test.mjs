@@ -169,6 +169,24 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
   const fileRes = await sendViaClaudeSocket({ socketPath: regFile, token: 't', wakeText: 'hi' })
   assert.equal(fileRes.ok, false)
   assert.equal(fileRes.reason, 'not_a_socket')
+
+  // Hung peer that never closes socket MUST fail closed with uds_timeout (never ok:true)
+  const hangSock = join(dir, 'hang.sock')
+  const sockets = []
+  const hangServer = createServer(conn => { sockets.push(conn) })
+  await new Promise(resolveListen => hangServer.listen(hangSock, resolveListen))
+  t.after(async () => {
+    for (const s of sockets) s.destroy()
+    await new Promise(resolveClose => hangServer.close(resolveClose))
+  })
+  const timeoutRes = await sendViaClaudeSocket({
+    socketPath: hangSock,
+    token: 'tok-123',
+    wakeText: 'hi',
+    timeoutMs: 80,
+  })
+  assert.equal(timeoutRes.ok, false)
+  assert.equal(timeoutRes.reason, 'uds_timeout')
 })
 
 test('buildClaudeCliArgs enforces recursion guards and refuses bypassPermissions without opt-in', () => {
@@ -245,6 +263,13 @@ test('parseStreamJsonDelivery enforces single SendMessage, exact target match, a
   // `[id]` suffix format accepted
   const withIdSend = okSend.replace('"target-a"', '"target [abc123]"')
   assert.equal(parseStreamJsonDelivery(withIdSend, { expectedTarget: 'target' }).ok, true)
+  // Missing recipient rejected even when expectedTarget is null
+  const noRecipientSend = okSend.replace('"to":"target-a",', '')
+  assert.equal(parseStreamJsonDelivery(noRecipientSend).ok, false)
+  assert.equal(parseStreamJsonDelivery(noRecipientSend).reason, 'recipient_unverified')
+  // Array expectedTarget candidates (auto-bound session_name / session_id)
+  assert.equal(parseStreamJsonDelivery(okSend, { expectedTarget: ['other', 'target-a'] }).ok, true)
+  assert.equal(parseStreamJsonDelivery(okSend, { expectedTarget: ['other', 'sess-99'] }).reason, 'target_mismatch')
 })
 
 test('sendViaClaudeCli runs in isolated 0700 cwd, strips recursion env, restores snapshot, kills timeout group & survives sync spawn throw', async t => {
@@ -341,7 +366,17 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
   const lock3 = acquireDrainLock(pluginData, { nowMs: () => 2000, alive: () => false })
   assert.equal(lock3.acquired, true, 'dead PID lock reclaimed')
   assert.equal(releaseDrainLock(lock1.lockPath, lock1.nonce), false, 'old nonce cannot unlink new holder lock')
-  assert.equal(releaseDrainLock(lock3.lockPath, lock3.nonce), true)
+  assert.equal(releaseDrainLock(lock3.lockPath, lock3.nonce, lock3.dev, lock3.ino + 1), false, 'mismatched inode cannot unlink lock')
+  assert.equal(releaseDrainLock(lock3.lockPath, lock3.nonce, lock3.dev, lock3.ino), true)
+
+  // Concurrent stale-reclaim guard (.reclaim) prevents a second reclaimer from stealing replacement lock
+  const lock4 = acquireDrainLock(pluginData, { nowMs: () => 3000, alive: () => true })
+  assert.equal(lock4.acquired, true)
+  writeFileSync(`${lock4.lockPath}.reclaim`, JSON.stringify({ pid: 999999, sig: 'other', at: 3000 }), { mode: 0o600 })
+  const lock5 = acquireDrainLock(pluginData, { nowMs: () => 3500, alive: () => false })
+  assert.equal(lock5.acquired, false, 'active reclaim guard blocks second reclaimer from moving lock')
+  rmSync(`${lock4.lockPath}.reclaim`, { force: true })
+  assert.equal(releaseDrainLock(lock4.lockPath, lock4.nonce, lock4.dev, lock4.ino), true)
 
   await runCli(
     ['claude-notify', 'install', '--target', 'sess-a', '--cooldown-ms', '10000', '--hourly-cap', '2', '--plugin-data', pluginData],

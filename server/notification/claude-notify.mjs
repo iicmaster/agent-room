@@ -16,7 +16,7 @@
 // Zero external runtime npm dependencies.
 
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants as fsConstants,
@@ -211,11 +211,7 @@ export async function sendViaClaudeSocket({
     }
 
     timer = setTimeout(() => {
-      if (written && !peerRejected) {
-        finish({ ok: true, transport: 'uds', acked: false })
-      } else {
-        finish({ ok: false, transport: 'uds', reason: 'uds_timeout' })
-      }
+      finish({ ok: false, transport: 'uds', reason: 'uds_timeout' })
     }, timeoutMs)
     timer.unref?.()
 
@@ -410,22 +406,20 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
   }
 
   const recipient = succeeded[0].recipient
-  const normalizedExpected = typeof expectedTarget === 'string' && expectedTarget.trim().length > 0
-    ? expectedTarget.trim()
-    : null
-  if (normalizedExpected !== null) {
-    if (typeof recipient !== 'string' || recipient.length === 0) {
-      return { ok: false, reason: 'recipient_unverified', sendCount: 1, targets: [], costUsd }
-    }
-    if (!recipientMatchesTarget(recipient, normalizedExpected)) {
-      return { ok: false, reason: 'target_mismatch', sendCount: 1, targets: [recipient], costUsd }
-    }
+  if (typeof recipient !== 'string' || recipient.trim().length === 0) {
+    return { ok: false, reason: 'recipient_unverified', sendCount: 1, targets: [], costUsd }
+  }
+  const expectedCandidates = Array.isArray(expectedTarget)
+    ? expectedTarget.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
+    : (typeof expectedTarget === 'string' && expectedTarget.trim().length > 0 ? [expectedTarget.trim()] : [])
+  if (expectedCandidates.length > 0 && !expectedCandidates.some(cand => recipientMatchesTarget(recipient, cand))) {
+    return { ok: false, reason: 'target_mismatch', sendCount: 1, targets: [recipient], costUsd }
   }
 
   return {
     ok: true,
     sendCount: 1,
-    targets: recipient ? [recipient] : [],
+    targets: [recipient],
     costUsd,
   }
 }
@@ -484,6 +478,7 @@ export async function sendViaClaudeCli({
   model = CLAUDE_NOTIFY_DEFAULT_MODEL,
   effort = CLAUDE_NOTIFY_DEFAULT_EFFORT,
   target = null,
+  expectedTarget = null,
   wakeText,
   permissionMode = null,
   allowAutonomousWake = false,
@@ -561,7 +556,7 @@ export async function sendViaClaudeCli({
         })
         return
       }
-      const parsed = parseStreamJsonDelivery(stdout, { expectedTarget: target })
+      const parsed = parseStreamJsonDelivery(stdout, { expectedTarget: expectedTarget ?? target })
       if (!parsed.ok) {
         finish({
           ok: false,
@@ -802,9 +797,14 @@ export function enqueueWake({
   return { ok: true, filePath, event: payload }
 }
 
+function lockFingerprint(info, rawText) {
+  return createHash('sha256').update(`${info.dev}:${info.ino}:${rawText}`).digest('hex')
+}
+
 /**
- * Atomic single-flight lock via temp file + `linkSync`. Parse failures on an
- * existing lock younger than `staleMs` are treated as busy (never stolen).
+ * Atomic single-flight lock via temp file + `linkSync`, with serialized
+ * `sha256(dev:ino:raw)` stale-reclaim guard so concurrent reclaimers never
+ * move a replacement lock.
  */
 export function acquireDrainLock(pluginDataDir, {
   staleMs = CLAUDE_NOTIFY_LOCK_STALE_MS,
@@ -813,6 +813,7 @@ export function acquireDrainLock(pluginDataDir, {
 } = {}) {
   ensurePrivateDirectory(pluginDataDir)
   const lockPath = claudeNotifyLockPath(pluginDataDir)
+  const reclaimGuardPath = `${lockPath}.reclaim`
   const nonce = randomUUID()
   const lockJson = `${JSON.stringify({ pid: process.pid, nonce, started_at_ms: nowMs() })}\n`
 
@@ -828,25 +829,29 @@ export function acquireDrainLock(pluginDataDir, {
       }
       linkSync(tmpPath, lockPath)
       linked = true
-      return { acquired: true, lockPath, nonce }
+      const ownInfo = lstatSync(lockPath)
+      return { acquired: true, lockPath, nonce, dev: ownInfo.dev, ino: ownInfo.ino }
     } catch (error) {
       if (!linked && error?.code !== 'EEXIST') throw error
     } finally {
       try { unlinkSync(tmpPath) } catch { /* ignore */ }
     }
 
+    let info
     let ageMs = 0
     try {
-      const info = lstatSync(lockPath)
+      info = lstatSync(lockPath)
       ageMs = Math.max(0, nowMs() - info.mtimeMs)
     } catch (err) {
       if (err?.code === 'ENOENT') continue
       return { acquired: false, lockPath, nonce: null }
     }
 
+    let rawText = ''
     let holder = null
     try {
-      holder = JSON.parse(readFileSync(lockPath, 'utf8'))
+      rawText = readFileSync(lockPath, 'utf8')
+      holder = JSON.parse(rawText)
     } catch {
       if (ageMs < staleMs) return { acquired: false, lockPath, nonce: null }
     }
@@ -855,12 +860,41 @@ export function acquireDrainLock(pluginDataDir, {
     if (!holderDead && ageMs < staleMs) {
       return { acquired: false, lockPath, nonce: null }
     }
-    const staleTemp = `${lockPath}.stale-${randomUUID()}`
+
+    const staleSig = lockFingerprint(info, rawText)
+    let guardFd
     try {
+      guardFd = openSync(reclaimGuardPath, EXCLUSIVE_FLAGS, 0o600)
+      writeSync(guardFd, `${JSON.stringify({ pid: process.pid, sig: staleSig, at: nowMs() })}\n`, 0, 'utf8')
+      closeSync(guardFd)
+      guardFd = undefined
+    } catch (err) {
+      if (guardFd !== undefined) { try { closeSync(guardFd) } catch { /* ignore */ } }
+      if (err?.code === 'EEXIST') {
+        try {
+          const gInfo = lstatSync(reclaimGuardPath)
+          if (Math.max(0, nowMs() - gInfo.mtimeMs) >= staleMs) {
+            try { unlinkSync(reclaimGuardPath) } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+      return { acquired: false, lockPath, nonce: null }
+    }
+
+    try {
+      const curInfo = lstatSync(lockPath)
+      const curRaw = readFileSync(lockPath, 'utf8')
+      if (lockFingerprint(curInfo, curRaw) !== staleSig) {
+        // Lock was already replaced by another winner; retry without touching it.
+        continue
+      }
+      const staleTemp = `${lockPath}.stale-${randomUUID()}`
       renameSync(lockPath, staleTemp)
       try { unlinkSync(staleTemp) } catch { /* ignore */ }
     } catch {
       return { acquired: false, lockPath, nonce: null }
+    } finally {
+      try { unlinkSync(reclaimGuardPath) } catch { /* ignore */ }
     }
   }
   return { acquired: false, lockPath, nonce: null }
@@ -873,9 +907,11 @@ export function touchDrainLock(lockPath, nowMs = () => Date.now()) {
   } catch { /* ignore */ }
 }
 
-export function releaseDrainLock(lockPath, nonce) {
+export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
   if (!lockPath || !nonce) return false
   try {
+    const info = lstatSync(lockPath)
+    if (dev !== null && ino !== null && (info.dev !== dev || info.ino !== ino)) return false
     const holder = JSON.parse(readFileSync(lockPath, 'utf8'))
     if (holder?.nonce !== nonce) return false
     unlinkSync(lockPath)
@@ -1121,6 +1157,12 @@ export async function drainSpool({
         // 2. Fallback to one-shot `claude -p --model haiku`
         if (!result || !result.ok) {
           const udsReason = result ? result.reason : socketMatch.reason
+          const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
+          const expectedCandidates = target
+            ? [target]
+            : (socketMatch.matched
+              ? [socketMatch.matched.session_name, socketMatch.matched.session_id].filter(Boolean)
+              : [])
           if (effectiveConfig.claude_path || env?.CLAUDE_BIN) {
             try {
               const cliResult = await sendCliFn({
@@ -1128,7 +1170,8 @@ export async function drainSpool({
                 pluginDataDir,
                 model: effectiveConfig.model || CLAUDE_NOTIFY_DEFAULT_MODEL,
                 effort: effectiveConfig.effort || CLAUDE_NOTIFY_DEFAULT_EFFORT,
-                target,
+                target: boundTarget,
+                expectedTarget: expectedCandidates.length > 0 ? expectedCandidates : boundTarget,
                 wakeText,
                 permissionMode: effectiveConfig.permission_mode ?? null,
                 allowAutonomousWake: effectiveConfig.allow_autonomous_wake === true,
@@ -1180,7 +1223,7 @@ export async function drainSpool({
         })
       }
     } finally {
-      releaseDrainLock(lock.lockPath, lock.nonce)
+      releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)
     }
 
     if (deferredDelayMs !== null) {
