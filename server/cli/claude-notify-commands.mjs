@@ -370,6 +370,9 @@ export async function runClaudeNotifyDrain(tokens, {
     ...(sendSocketFn ? { sendSocketFn } : {}),
     ...(sendCliFn ? { sendCliFn } : {}),
   })
+  if (!result.ok) {
+    return refusal('drain', result.reason ?? 'drain_failed', 'claude-notify drain failed to deliver wake', result)
+  }
   return {
     status: 'ok',
     command: 'claude-notify drain',

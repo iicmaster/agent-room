@@ -372,9 +372,13 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
   // Concurrent stale-reclaim guard (.reclaim) prevents a second reclaimer from stealing replacement lock
   const lock4 = acquireDrainLock(pluginData, { nowMs: () => 3000, alive: () => true })
   assert.equal(lock4.acquired, true)
+  // Live PID lock past staleMs (ageMs=200_000) MUST NEVER be reclaimed
+  const lockLiveOld = acquireDrainLock(pluginData, { nowMs: () => 200_000, alive: () => true })
+  assert.equal(lockLiveOld.acquired, false, 'live PID lock is never reclaimed even past staleMs')
   writeFileSync(`${lock4.lockPath}.reclaim`, JSON.stringify({ pid: 999999, sig: 'other', at: 3000 }), { mode: 0o600 })
   const lock5 = acquireDrainLock(pluginData, { nowMs: () => 3500, alive: () => false })
   assert.equal(lock5.acquired, false, 'active reclaim guard blocks second reclaimer from moving lock')
+  assert.equal(releaseDrainLock(lock4.lockPath, lock4.nonce, lock4.dev, lock4.ino), false, 'release serializes with .reclaim guard and refuses to race')
   rmSync(`${lock4.lockPath}.reclaim`, { force: true })
   assert.equal(releaseDrainLock(lock4.lockPath, lock4.nonce, lock4.dev, lock4.ino), true)
 
@@ -454,6 +458,42 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
   })
   assert.equal(capRes.reason, 'hourly_cap_reached')
   assert.equal(capRes.dropped_count, 1)
+
+  // Failed delivery preserves 1 bounded retry, and terminal retry failure increments dropped_count + CLI drain exits 1
+  await runCli(
+    ['claude-notify', 'install', '--force', '--target', 'sess-a', '--cooldown-ms', '0', '--hourly-cap', '10', '--plugin-data', pluginData],
+    { pluginDataDir: pluginData, output: new PassThrough(), errorOutput: new PassThrough(), env: process.env },
+  )
+  clock += 1000
+  enqueueWake({ pluginDataDir: pluginData, roomId: 'r1', seq: 9, fromAddress: 'bob', trusted: true, nowMs: () => clock })
+  const retryDelays = []
+  const fail1 = await drainSpool({
+    pluginDataDir: pluginData,
+    nowMs: () => clock + 10,
+    listLiveSessions: () => [{ session_id: 'sess-a', socket_path: '/tmp/fake.sock', token: 'tok' }],
+    sendSocketFn: async () => ({ ok: false, transport: 'uds', reason: 'ECONNREFUSED', durationMs: 2 }),
+    sendCliFn: async () => ({ ok: false, transport: 'cli', reason: 'cli_timeout', durationMs: 20 }),
+    scheduleDelayedDrainFn: d => retryDelays.push(d),
+  })
+  assert.equal(fail1.ok, false)
+  assert.equal(fail1.deferred_retry, true)
+  assert.deepEqual(retryDelays, [5000])
+  assert.equal(readdirSync(claudeNotifySpoolDir(pluginData)).length, 1, 'retry entry retained after 1st failure')
+
+  // Second failure (retry exhausted) drops entry, increments dropped_count, and CLI drain exits 1
+  const { outcome: cliFailOutcome, exitCode: cliFailExit } = await runCli(
+    ['claude-notify', 'drain', '--plugin-data', pluginData],
+    {
+      pluginDataDir: pluginData,
+      output: new PassThrough(),
+      errorOutput: new PassThrough(),
+      env: { ...process.env, CLAUDE_BIN: '/nonexistent/claude' },
+    },
+  )
+  assert.equal(cliFailExit, 1, 'CLI drain must exit non-zero on terminal delivery failure')
+  assert.equal(cliFailOutcome.status, 'refusal')
+  assert.equal(readdirSync(claudeNotifySpoolDir(pluginData)).length, 0)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count >= 1, true)
 })
 
 test('CLI install/uninstall ownership & cleanup, autonomous-wake gate, missing pluginData refusal, status & SessionStart socket capture', async t => {

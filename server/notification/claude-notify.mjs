@@ -856,7 +856,11 @@ export function acquireDrainLock(pluginDataDir, {
       if (ageMs < staleMs) return { acquired: false, lockPath, nonce: null }
     }
 
-    const holderDead = Number.isSafeInteger(holder?.pid) && holder.pid > 1 && alive(holder.pid) !== true
+    const holderPidValid = Number.isSafeInteger(holder?.pid) && holder.pid > 1
+    if (holderPidValid && alive(holder.pid) === true) {
+      return { acquired: false, lockPath, nonce: null }
+    }
+    const holderDead = holderPidValid && alive(holder.pid) !== true
     if (!holderDead && ageMs < staleMs) {
       return { acquired: false, lockPath, nonce: null }
     }
@@ -909,6 +913,22 @@ export function touchDrainLock(lockPath, nowMs = () => Date.now()) {
 
 export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
   if (!lockPath || !nonce) return false
+  const reclaimGuardPath = `${lockPath}.reclaim`
+  let guardHeld = false
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    let guardFd
+    try {
+      guardFd = openSync(reclaimGuardPath, EXCLUSIVE_FLAGS, 0o600)
+      writeSync(guardFd, `${JSON.stringify({ pid: process.pid, release: true })}\n`, 0, 'utf8')
+      closeSync(guardFd)
+      guardHeld = true
+      break
+    } catch (err) {
+      if (guardFd !== undefined) { try { closeSync(guardFd) } catch { /* ignore */ } }
+      if (err?.code !== 'EEXIST') return false
+    }
+  }
+  if (!guardHeld) return false
   try {
     const info = lstatSync(lockPath)
     if (dev !== null && ino !== null && (info.dev !== dev || info.ino !== ino)) return false
@@ -918,6 +938,8 @@ export function releaseDrainLock(lockPath, nonce, dev = null, ino = null) {
     return true
   } catch {
     return false
+  } finally {
+    try { unlinkSync(reclaimGuardPath) } catch { /* ignore */ }
   }
 }
 
@@ -1188,10 +1210,9 @@ export async function drainSpool({
           }
         }
 
-        unlinkSpoolEntries(entries)
-
         const finishedAt = nowMs()
         if (result.ok) {
+          unlinkSpoolEntries(entries)
           deliveredCount += 1
           hourlyTimestamps.push(finishedAt)
           lastWakeByTarget[targetKey] = finishedAt
@@ -1200,18 +1221,91 @@ export async function drainSpool({
               lastSeqByRoom[item.room_id] = item.seq
             }
           }
+          lastOutcome = {
+            ok: true,
+            transport: result.transport,
+            reason: null,
+            uds_fallback_reason: result.uds_fallback_reason ?? null,
+            duration_ms: result.durationMs ?? 0,
+            coalesced_count: coalesced.length,
+            send_count: result.sendCount ?? null,
+          }
+          writeClaudeNotifyStatus(pluginDataDir, {
+            version: 1,
+            updated_at: new Date(finishedAt).toISOString(),
+            last_result: lastOutcome,
+            dropped_count: droppedCount,
+            hourly_timestamps: hourlyTimestamps,
+            last_wake_by_target: lastWakeByTarget,
+            last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+          })
+          continue
         }
 
+        const maxRetry = entries.reduce((max, entry) => Math.max(max, Number(entry.event?.retry_count) || 0), 0)
+        if (maxRetry < 1) {
+          // Persist one coalesced retry batch before unlinking old entries so transient
+          // failures never silently drop a wake; cap at 1 retry to avoid storms.
+          for (const item of coalesced) {
+            const base = `${String(finishedAt).padStart(15, '0')}-${process.pid}-${randomUUID()}`
+            const tmpRetry = join(spoolDir, `${base}.tmp`)
+            const finalRetry = join(spoolDir, `${base}.json`)
+            const retryPayload = {
+              room_id: item.room_id,
+              seq: item.seq,
+              event_kind: item.event_kind,
+              from_address: item.from_address,
+              trusted: item.trusted,
+              ...(item.scope ? { scope: item.scope } : {}),
+              retry_count: maxRetry + 1,
+              enqueued_at_ms: finishedAt,
+            }
+            const rfd = openSync(tmpRetry, EXCLUSIVE_FLAGS, 0o600)
+            try {
+              writeSync(rfd, `${JSON.stringify(retryPayload)}\n`, 0, 'utf8')
+            } finally {
+              closeSync(rfd)
+            }
+            renameSync(tmpRetry, finalRetry)
+          }
+          unlinkSpoolEntries(entries)
+          deferredDelayMs = 5_000
+          lastOutcome = {
+            ok: false,
+            transport: result.transport,
+            reason: result.reason ?? 'delivery_failed',
+            uds_fallback_reason: result.uds_fallback_reason ?? null,
+            duration_ms: result.durationMs ?? 0,
+            coalesced_count: coalesced.length,
+            send_count: result.sendCount ?? null,
+            deferred_retry: true,
+            retry_count: maxRetry + 1,
+            dropped_count: droppedCount,
+          }
+          writeClaudeNotifyStatus(pluginDataDir, {
+            version: 1,
+            updated_at: new Date(finishedAt).toISOString(),
+            last_result: lastOutcome,
+            dropped_count: droppedCount,
+            hourly_timestamps: hourlyTimestamps,
+            last_wake_by_target: lastWakeByTarget,
+            last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+          })
+          break
+        }
+
+        droppedCount += entries.length
+        unlinkSpoolEntries(entries)
         lastOutcome = {
-          ok: result.ok,
+          ok: false,
           transport: result.transport,
-          reason: result.reason ?? null,
+          reason: result.reason ?? 'delivery_failed',
           uds_fallback_reason: result.uds_fallback_reason ?? null,
           duration_ms: result.durationMs ?? 0,
           coalesced_count: coalesced.length,
           send_count: result.sendCount ?? null,
+          dropped_count: droppedCount,
         }
-
         writeClaudeNotifyStatus(pluginDataDir, {
           version: 1,
           updated_at: new Date(finishedAt).toISOString(),
