@@ -659,7 +659,7 @@ Commands:
       24 hours. Offline/401 is NOT a revoke. At most 100 scopes per 100 ms.
       Mutating by design - doctor stays strictly read-only.
 
-  agent-room claude-notify <install|uninstall|enqueue|drain|send|status>
+  agent-room claude-notify <install|uninstall|enqueue|drain|send|status|guard>
       Hybrid Claude Code cross-session notification bridge (Tier 3). Fast path
       delivers metadata-only wakes directly over CLAUDE_CODE_MESSAGING_SOCKET
       (captured by hook session-start); falls back to one-shot

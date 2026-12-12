@@ -1,4 +1,4 @@
-// CLI family: `agent-room claude-notify <install|uninstall|enqueue|drain|send|status>`
+// CLI family: `agent-room claude-notify <install|uninstall|enqueue|drain|send|status|guard>`
 //
 // Machine-readable JSON-lines grammar matching remote/invite CLI families:
 //   0 = ok, 1 = coded refusal, 2 = usage error.
@@ -15,6 +15,7 @@ import {
   CLAUDE_NOTIFY_DEFAULT_MODEL,
   CLAUDE_NOTIFY_HOURLY_CAP,
   CLAUDE_NOTIFY_OWNERSHIP_MARKER,
+  CLIENT_CONFIG_MAX_BYTES,
   NOTIFY_CONFIG_FILENAME,
 } from '../constants.mjs'
 import { atomicWriteJson, ensurePrivateDirectory, readJsonFile } from '../runtime.mjs'
@@ -29,6 +30,7 @@ import {
   drainSpool,
   enqueueWake,
   ensureIsolatedClaudeCwd,
+  evaluateSendMessageGuard,
   formatWakeMessage,
   matchLiveSocketTarget,
   probeClaudeVersion,
@@ -518,6 +520,63 @@ export async function runClaudeNotifyStatus(tokens, {
   }
 }
 
+async function readBoundedInput(input, maxBytes = CLIENT_CONFIG_MAX_BYTES) {
+  if (!input || typeof input[Symbol.asyncIterator] !== 'function') {
+    return { ok: true, text: '' }
+  }
+  const chunks = []
+  let total = 0
+  for await (const chunk of input) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk)
+    total += buf.length
+    if (total > maxBytes) return { ok: false, reason: 'input_too_large' }
+    chunks.push(buf)
+  }
+  return { ok: true, text: Buffer.concat(chunks).toString('utf8') }
+}
+
+/**
+ * Claude Code PreToolUse command hook handler for `SendMessage`. Exits 2 (via
+ * coded `usage` outcome) to block unauthorized recipients or >1 send BEFORE
+ * any cross-session side effect executes.
+ */
+export async function runClaudeNotifyGuard({ input = process.stdin, env = process.env } = {}) {
+  const rawTargets = env?.AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS
+  let allowedTargets = []
+  if (typeof rawTargets === 'string' && rawTargets.trim().length > 0) {
+    try {
+      const parsedTargets = JSON.parse(rawTargets)
+      if (!Array.isArray(parsedTargets)) {
+        return usage('guard', 'claude-notify guard blocked: invalid_allowed_targets')
+      }
+      allowedTargets = parsedTargets
+    } catch {
+      return usage('guard', 'claude-notify guard blocked: invalid_allowed_targets')
+    }
+  }
+  const rawInput = await readBoundedInput(input)
+  if (!rawInput.ok) {
+    return usage('guard', `claude-notify guard blocked: ${rawInput.reason}`)
+  }
+  let payload = {}
+  if (rawInput.text.trim().length > 0) {
+    try {
+      payload = JSON.parse(rawInput.text)
+    } catch {
+      return usage('guard', 'claude-notify guard blocked: invalid_hook_json')
+    }
+  }
+  const toolInput = payload?.tool_input ?? payload?.toolInput ?? {}
+  const sendMarkerPath = typeof env?.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER === 'string' && env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER.length > 0
+    ? env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER
+    : null
+  const decision = evaluateSendMessageGuard({ toolInput, allowedTargets, sendMarkerPath })
+  if (!decision.allow) {
+    return usage('guard', `claude-notify guard blocked: ${decision.reason}`)
+  }
+  return { status: 'ok', command: 'claude-notify guard', lines: [] }
+}
+
 export async function runClaudeNotifyFamilyCommand(subcommand, tokens, deps) {
   if (subcommand === 'install') return runClaudeNotifyInstall(tokens, deps)
   if (subcommand === 'uninstall') return runClaudeNotifyUninstall(tokens, deps)
@@ -525,8 +584,9 @@ export async function runClaudeNotifyFamilyCommand(subcommand, tokens, deps) {
   if (subcommand === 'drain') return runClaudeNotifyDrain(tokens, deps)
   if (subcommand === 'send') return runClaudeNotifySend(tokens, deps)
   if (subcommand === 'status') return runClaudeNotifyStatus(tokens, deps)
+  if (subcommand === 'guard') return runClaudeNotifyGuard(deps)
   return usage(
     String(subcommand ?? ''),
-    'expected one of: install, uninstall, enqueue, drain, send, status',
+    'expected one of: install, uninstall, enqueue, drain, send, status, guard',
   )
 }

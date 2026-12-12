@@ -8,8 +8,9 @@
 //      <10 ms, own-child verified).
 //   2. Fallback (One-shot `claude -p --model haiku`): when no deterministic live
 //      UDS socket is available or UDS delivery fails, invokes `claude -p` in an
-//      isolated 0700 cwd with `--strict-mcp-config`, `--tools ListAgents,SendMessage`,
-//      `disableAllHooks: true`, `crossSessionInbound: "refuse"`, and
+//      isolated 0700 cwd with `--strict-mcp-config`, `--setting-sources ""`,
+//      `--tools ListAgents,SendMessage`, a `--settings` `PreToolUse` SendMessage
+//      guard (recipient + single-send lock), `crossSessionInbound: "refuse"`, and
 //      `--output-format stream-json --verbose` to verify `SendMessage` actually
 //      succeeded.
 //
@@ -34,6 +35,7 @@ import {
 } from 'node:fs'
 import { connect } from 'node:net'
 import { basename, isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import {
   CLAUDE_NOTIFY_CONFIG_FILENAME,
@@ -69,6 +71,13 @@ const ONE_HOUR_MS = 60 * 60 * 1000
 const CLI_OUTPUT_MAX_BYTES = 256 * 1024
 const SPOOL_FILE_MAX_BYTES = 16 * 1024
 const LAST_SEQ_ROOM_CAP = 512
+const DEFAULT_CLI_ENTRY_PATH = fileURLToPath(new URL('../cli/agent-room.mjs', import.meta.url))
+const NON_RETRYABLE_DELIVERY_REASONS = new Set([
+  'target_mismatch',
+  'multiple_sends_rejected',
+  'send_pretool_blocked',
+  'recipient_unverified',
+])
 
 export function hasControlChars(value) {
   return /[\u0000-\u001f\u007f]/.test(String(value ?? ''))
@@ -234,9 +243,22 @@ export async function sendViaClaudeSocket({
     socket.on('close', hadError => {
       if (hadError || !written) {
         finish({ ok: false, transport: 'uds', reason: 'socket_closed_before_write' })
-      } else if (!peerRejected) {
-        finish({ ok: true, transport: 'uds', acked: false })
+        return
       }
+      if (peerRejected) return
+      const trimmed = replyBuf.trim()
+      if (trimmed.length === 0) {
+        finish({ ok: true, transport: 'uds', acked: false })
+        return
+      }
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed && typeof parsed === 'object' && (parsed.ok === true || parsed.accepted === true)) {
+          finish({ ok: true, transport: 'uds', acked: true })
+          return
+        }
+      } catch { /* fail closed below */ }
+      finish({ ok: false, transport: 'uds', reason: 'uds_unexpected_reply' })
     })
     socket.on('connect', () => {
       socket.end(payload, 'utf8', () => {
@@ -266,6 +288,14 @@ export function buildClaudeSystemPrompt({ target = null } = {}) {
  * Build deterministic, recursion-proof `claude -p` CLI arguments.
  * `bypassPermissions` is refused unless `allowAutonomousWake === true`.
  */
+function quotePosixShellArg(value) {
+  const str = String(value ?? '')
+  if (hasControlChars(str)) {
+    throw new Error('shell_arg_control_char_rejected')
+  }
+  return `'${str.replace(/'/g, `'"'"'`)}'`
+}
+
 export function buildClaudeCliArgs({
   model = CLAUDE_NOTIFY_DEFAULT_MODEL,
   effort = CLAUDE_NOTIFY_DEFAULT_EFFORT,
@@ -273,6 +303,8 @@ export function buildClaudeCliArgs({
   wakeText,
   permissionMode = null,
   allowAutonomousWake = false,
+  nodePath = process.execPath,
+  cliEntryPath = DEFAULT_CLI_ENTRY_PATH,
 } = {}) {
   const safeModel = /^[A-Za-z0-9._-]{1,64}$/.test(String(model ?? '')) && !String(model).startsWith('-')
     ? String(model)
@@ -280,6 +312,18 @@ export function buildClaudeCliArgs({
   const safeEffort = /^[A-Za-z0-9_-]{1,16}$/.test(String(effort ?? '')) && !String(effort).startsWith('-')
     ? String(effort)
     : CLAUDE_NOTIFY_DEFAULT_EFFORT
+  const guardCommand = `${quotePosixShellArg(nodePath)} ${quotePosixShellArg(cliEntryPath)} claude-notify guard`
+  const settingsPayload = {
+    crossSessionInbound: 'refuse',
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'SendMessage',
+          hooks: [{ type: 'command', command: guardCommand }],
+        },
+      ],
+    },
+  }
   const args = [
     '-p',
     '--model', safeModel,
@@ -288,10 +332,10 @@ export function buildClaudeCliArgs({
     '--disable-slash-commands',
     '--strict-mcp-config',
     '--mcp-config', '{"mcpServers":{}}',
-    '--setting-sources', 'user',
+    '--setting-sources', '',
     '--tools', 'ListAgents,SendMessage',
     '--allowedTools', 'ListAgents,SendMessage',
-    '--settings', JSON.stringify({ crossSessionInbound: 'refuse', disableAllHooks: true }),
+    '--settings', JSON.stringify(settingsPayload),
     '--output-format', 'stream-json',
     '--verbose',
   ]
@@ -330,9 +374,40 @@ function extractRecipientFromInput(input) {
 }
 
 function recipientMatchesTarget(recipient, expectedTarget) {
-  const actual = recipient.trim().toLowerCase()
-  const expected = expectedTarget.trim().toLowerCase()
-  return actual === expected || actual.startsWith(`${expected} [`)
+  return recipient.trim().toLowerCase() === expectedTarget.trim().toLowerCase()
+}
+
+/**
+ * Enforce recipient binding and single-send semantics in PreToolUse before
+ * Claude Code's SendMessage executes any side effect.
+ */
+export function evaluateSendMessageGuard({
+  toolInput,
+  allowedTargets = [],
+  sendMarkerPath = null,
+} = {}) {
+  const recipient = extractRecipientFromInput(toolInput)
+  if (!recipient) {
+    return { allow: false, reason: 'recipient_missing' }
+  }
+  const candidates = Array.isArray(allowedTargets)
+    ? allowedTargets.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
+    : []
+  if (candidates.length > 0 && !candidates.some(cand => recipientMatchesTarget(recipient, cand))) {
+    return { allow: false, reason: 'target_mismatch' }
+  }
+  if (typeof sendMarkerPath === 'string' && sendMarkerPath.length > 0) {
+    try {
+      const fd = openSync(sendMarkerPath, EXCLUSIVE_FLAGS, 0o600)
+      closeSync(fd)
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        return { allow: false, reason: 'multiple_sends_rejected' }
+      }
+      return { allow: false, reason: 'guard_marker_failed' }
+    }
+  }
+  return { allow: true }
 }
 
 /**
@@ -369,11 +444,13 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
       } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && sendCalls.has(block.tool_use_id)) {
         const call = sendCalls.get(block.tool_use_id)
         const resultText = extractToolResultText(block.content)
+        const blockedByGuard = block.is_error === true && /PreToolUse:SendMessage hook error/i.test(resultText)
         const refused = block.is_error === true || /^(?:Not (?:sent|delivered)|Held|Refused)\b/i.test(resultText.trim())
         sendResults.push({
           id: block.tool_use_id,
           recipient: call.recipient,
           ok: !refused,
+          blockedByGuard,
         })
       }
     }
@@ -396,9 +473,10 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
 
   const succeeded = sendResults.filter(entry => entry.ok)
   if (succeeded.length !== 1) {
+    const blockedByGuard = sendResults.some(entry => entry.blockedByGuard)
     return {
       ok: false,
-      reason: 'send_tool_failed',
+      reason: blockedByGuard ? 'send_pretool_blocked' : 'send_tool_failed',
       sendCount: sendCalls.size,
       targets: sendResults.map(entry => entry.recipient).filter(Boolean),
       costUsd,
@@ -498,6 +576,14 @@ export async function sendViaClaudeCli({
   const cwd = ensureIsolatedClaudeCwd(pluginDataDir)
   const args = buildClaudeCliArgs({ model, effort, target, wakeText, permissionMode, allowAutonomousWake })
   const childEnv = buildClaudeChildEnv({ envSnapshot, baseEnv })
+  const expectedCandidates = Array.isArray(expectedTarget)
+    ? expectedTarget.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
+    : (typeof expectedTarget === 'string' && expectedTarget.trim().length > 0
+      ? [expectedTarget.trim()]
+      : (typeof target === 'string' && target.trim().length > 0 ? [target.trim()] : []))
+  const sendMarkerPath = join(cwd, `.send-guard-${process.pid}-${randomUUID()}.lock`)
+  childEnv.AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS = JSON.stringify(expectedCandidates)
+  childEnv.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER = sendMarkerPath
 
   return new Promise(resolvePromise => {
     let settled = false
@@ -510,6 +596,7 @@ export async function sendViaClaudeCli({
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
+      try { unlinkSync(sendMarkerPath) } catch { /* ignore */ }
       resolvePromise({ ...result, durationMs: Math.max(0, nowMs() - startedAt) })
     }
 
@@ -787,28 +874,17 @@ export function enqueueWake({
     if (existing.length >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
       const toDrop = existing.slice(0, existing.length - CLAUDE_NOTIFY_SPOOL_MAX_FILES + 1)
       for (const name of toDrop) {
+        const srcPath = join(spoolDir, name)
+        const dropPath = join(spoolDir, name.replace(/\.json$/, '.drop'))
         try {
-          unlinkSync(join(spoolDir, name))
+          // Atomically transition overflow entries `.json` -> `.drop` in a single rename
+          // so process interruption never leaves unlinked wakes uncounted.
+          renameSync(srcPath, dropPath)
           droppedOverflow += 1
         } catch { /* ignore */ }
       }
     }
   } catch { /* ignore */ }
-
-  if (droppedOverflow > 0) {
-    // Record overflow out-of-band in `.drop` so claude-notify-status.json stays
-    // strictly single-writer under the drain lock (no lost-update race).
-    const dropBase = `overflow-${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
-    const dropTmp = join(spoolDir, `${dropBase}.tmp`)
-    const dropPath = join(spoolDir, `${dropBase}.drop`)
-    const dfd = openSync(dropTmp, EXCLUSIVE_FLAGS, 0o600)
-    try {
-      writeSync(dfd, `${JSON.stringify({ dropped: droppedOverflow })}\n`, 0, 'utf8')
-    } finally {
-      closeSync(dfd)
-    }
-    renameSync(dropTmp, dropPath)
-  }
 
   const baseName = `${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}`
   const tmpPath = join(spoolDir, `${baseName}.tmp`)
@@ -1369,8 +1445,9 @@ export async function drainSpool({
           continue
         }
 
-        const retryable = coalesced.filter(item => item.retry_count < 1)
-        const exhausted = coalesced.filter(item => item.retry_count >= 1)
+        const nonRetryable = NON_RETRYABLE_DELIVERY_REASONS.has(result.reason)
+        const retryable = nonRetryable ? [] : coalesced.filter(item => item.retry_count < 1)
+        const exhausted = nonRetryable ? coalesced : coalesced.filter(item => item.retry_count >= 1)
         droppedCount += exhausted.reduce((sum, item) => sum + item.entry_count, 0)
 
         if (retryable.length > 0) {
