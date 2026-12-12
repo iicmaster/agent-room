@@ -24,6 +24,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  CLAUDE_NOTIFY_DEFAULT_MODEL,
   DOCTOR_PROBE_TIMEOUT_MS,
   DOCTOR_TOTAL_BUDGET_MS,
   LOOP_GLOBAL_LIMIT,
@@ -31,6 +32,7 @@ import {
   NOFILE_RECOMMENDED,
   NOTIFY_GATE_STATES,
 } from '../constants.mjs'
+import { readClaudeNotifyConfig, readClaudeNotifyStatus } from '../notification/claude-notify.mjs'
 import { verifyClaudeChannel, CHANNEL_TIER } from '../client/channel-verification.mjs'
 import { resolveNotifyConfig, verifyExecutable } from '../notification/tier3-notify.mjs'
 import { probeNofile } from './bootstrap-commands.mjs'
@@ -199,11 +201,21 @@ export function probeTier2({ hooks } = {}) {
 
 export function probeTier3({ env = process.env, pluginDataDir } = {}) {
   const config = resolveNotifyConfig({ env, pluginDataDir })
+  const claudeConfig = pluginDataDir ? readClaudeNotifyConfig(pluginDataDir) : null
+  const claudeStatus = claudeConfig && pluginDataDir ? readClaudeNotifyStatus(pluginDataDir) : null
+  const claudeAddon = claudeConfig ? {
+    claude_notify: {
+      configured: true,
+      target: claudeConfig.target ?? null,
+      model: claudeConfig.model ?? CLAUDE_NOTIFY_DEFAULT_MODEL,
+      last_result: claudeStatus?.last_result ?? null,
+    },
+  } : {}
   if (config.status === 'misconfigured') {
-    return { status: 'misconfigured', provenance: config.provenance, reason: config.reason, freshness: 'live-probe' }
+    return { status: 'misconfigured', provenance: config.provenance, reason: config.reason, freshness: 'live-probe', ...claudeAddon }
   }
   if (config.status === 'none') {
-    return { status: 'not-configured', provenance: 'no local Tier 3 config', freshness: 'live-probe' }
+    return { status: 'not-configured', provenance: 'no local Tier 3 config', freshness: 'live-probe', ...claudeAddon }
   }
   const verified = verifyExecutable(config.argv[0], { mode: config.mode })
   return {
@@ -212,6 +224,7 @@ export function probeTier3({ env = process.env, pluginDataDir } = {}) {
     ...(verified.ok ? {} : { reason: verified.reason }),
     executable: verified.ok ? config.argv[0] : undefined,
     freshness: 'live-probe',
+    ...claudeAddon,
   }
 }
 
@@ -421,6 +434,10 @@ export function formatDoctor({ report, health }, { json = false } = {}) {
     `  held: ${report.held.count} (metadata only)`,
     `  loop: pairs_paused=${report.loop.pairs_paused} global_paused=${report.loop.global_paused}`,
   ]
+  const cn = report.notify?.tiers?.['3']?.claude_notify
+  if (cn?.configured) {
+    lines.push(`  claude_notify: target=${cn.target ?? 'auto'} model=${cn.model} last=${cn.last_result ? (cn.last_result.ok ? cn.last_result.transport : cn.last_result.reason) : 'none'}`)
+  }
   return lines
 }
 

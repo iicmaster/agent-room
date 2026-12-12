@@ -86,7 +86,7 @@ import { reconnectDelayMs } from '../client/api-client.mjs'
 import { loadPersistedCursors } from '../client/cursors.mjs'
 import { createDeliveryClassifier } from './delivery.mjs'
 import { decideHeldWake, loadWakePolicy, policyIdentity } from './wake-policy.mjs'
-import { notifyMetadata, normalizeNotifyCommand, runTier3Notify } from './tier3-notify.mjs'
+import { notifyMetadata, resolveNotifyConfig, runTier3Notify } from './tier3-notify.mjs'
 
 export const INBOX_FILENAME = 'inbox.jsonl'
 export const NOTIFIER_ENV = 'AGENT_ROOM_NOTIFIER'
@@ -159,7 +159,17 @@ export function startNotifier({
   const controller = new AbortController()
   const { signal } = controller
   const inboxPath = join(pluginDataDir, INBOX_FILENAME)
-  const notifyCmd = env[NOTIFY_CMD_ENV] || null
+  let cachedNotifyConfig = null
+  let cachedNotifyAt = 0
+  const currentNotifyConfig = () => {
+    const now = Date.now()
+    if (cachedNotifyConfig === null || now - cachedNotifyAt > 1000) {
+      cachedNotifyConfig = resolveNotifyConfig({ env, pluginDataDir })
+      cachedNotifyAt = now
+    }
+    return cachedNotifyConfig
+  }
+  const hasNotifyConfig = () => currentNotifyConfig().status !== 'none'
   const rooms = new Map()
   let firstListing = null
   let ready = false
@@ -295,7 +305,7 @@ export function startNotifier({
       metadata,
       errorOutput,
       signal,
-      config: normalizeNotifyCommand(notifyCmd),
+      config: currentNotifyConfig(),
     })
     if (result.ok === false && result.reason !== 'aborted') {
       // The poke was lost: say so in the inbox with the REDACTED code only —
@@ -380,7 +390,7 @@ export function startNotifier({
       if (row.held === true && decideHeldWake({ ...ledger, fingerprint: row.actor_fingerprint, policy }) === false) continue
       const line = `${JSON.stringify(inboxEntry(roomId, row))}\n`
       deliverWakeLine(line)
-      if (notifyCmd !== null) scheduleHook(line)
+      if (hasNotifyConfig()) scheduleHook(line)
       // Story 4.1: offer this judged row to the optional Tier 1A channel sink.
       // The sink runs the 3.2 guard and XML-escapes; a held row is ignored there.
       // Failures are swallowed here (the inbox already carried the wake) — a
@@ -406,7 +416,7 @@ export function startNotifier({
     const line = `${JSON.stringify({ ts: new Date().toISOString(), kind: STATUS_KIND, event: 'unread_backlog', room_id: roomId, unread_from: storedCursor, head_seq: head, foreign_in_window: fresh.length, window_from_seq: fromSeq })}\n`
     // The hint is a wake, not just a note: a hook-only host must be poked by
     // the backlog too. The inbox line and the hook share the same payload.
-    if (deliverWakeLine(line) && notifyCmd !== null) scheduleHook(line)
+    if (deliverWakeLine(line) && hasNotifyConfig()) scheduleHook(line)
   }
 
   // The unwatched-room probe: one bounded page read for one room past the
@@ -563,7 +573,7 @@ export function startNotifier({
         watched: [...rooms.values()].filter(entry => entry.watcher !== null).length,
         rooms_total: rooms.size,
         backlog_hints: pendingBacklogs.length,
-        hook: notifyCmd === null ? 'none' : 'configured',
+        hook: hasNotifyConfig() ? 'configured' : 'none',
       })
       ready = true
     }

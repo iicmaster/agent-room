@@ -25,7 +25,9 @@ import {
 import { instanceDataDirectory } from '../runtime.mjs'
 import {
   hashHostSessionId,
+  resolveHostPid,
   sessionScopeKey,
+  writeClaudeMessagingState,
   writeScopeBinding,
 } from '../client/session-state.mjs'
 import {
@@ -149,6 +151,22 @@ function sessionStart(payload, { env, pluginDataDir, cwd }) {
   const { scope, effectiveCwd } = resolveScope(payload, { env, pluginDataDir: pdata, cwd })
   if (pdata) {
     try { writeScopeBinding({ pluginDataDir: pdata, scope, env, cwd: effectiveCwd }) } catch { /* fail-open */ }
+    if (typeof env?.CLAUDE_CODE_MESSAGING_SOCKET === 'string' && env.CLAUDE_CODE_MESSAGING_SOCKET.length > 0) {
+      try {
+        writeClaudeMessagingState({
+          pluginDataDir: pdata,
+          scope,
+          sessionId: typeof payload.session_id === 'string' ? payload.session_id : null,
+          sessionName: typeof payload.session_name === 'string'
+            ? payload.session_name
+            : (typeof env?.CLAUDE_CODE_SESSION_NAME === 'string' ? env.CLAUDE_CODE_SESSION_NAME : null),
+          socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET,
+          token: typeof env?.CLAUDE_CODE_MESSAGING_TOKEN === 'string' ? env.CLAUDE_CODE_MESSAGING_TOKEN : null,
+          pid: resolveHostPid(env, process.ppid),
+          cwd: effectiveCwd,
+        })
+      } catch { /* fail-open */ }
+    }
   }
   if (typeof env?.CLAUDE_ENV_FILE === 'string' && env.CLAUDE_ENV_FILE.length > 0) {
     try { appendScopeToClaudeEnvFile(env.CLAUDE_ENV_FILE, scope) } catch { /* fail-open */ }
