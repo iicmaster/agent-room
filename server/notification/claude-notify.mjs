@@ -768,7 +768,8 @@ function readClaudeNotifyStatusRaw(pluginDataDir) {
 export function readClaudeNotifyStatus(pluginDataDir) {
   if (!pluginDataDir) return null
   const doc = readClaudeNotifyStatusRaw(pluginDataDir)
-  const overflow = readOverflowDrops(claudeNotifySpoolDir(pluginDataDir))
+  const absorbedSet = new Set(Array.isArray(doc?.last_absorbed_drops) ? doc.last_absorbed_drops : [])
+  const overflow = readOverflowDrops(claudeNotifySpoolDir(pluginDataDir), { absorbedSet })
   if (!doc) {
     if (overflow.count === 0) return null
     return {
@@ -779,6 +780,7 @@ export function readClaudeNotifyStatus(pluginDataDir) {
       hourly_timestamps: [],
       last_wake_by_target: {},
       last_seq_by_room: {},
+      last_absorbed_drops: [],
     }
   }
   if (overflow.count === 0) return doc
@@ -956,18 +958,19 @@ export function enqueueWake({
     const ts = nowMs()
     let droppedOverflow = 0
     try {
-      // Recover any already-subsumed `.drop` files left by an interrupted compaction first.
-      cleanupSubsumedDrops(spoolDir)
+      // Under exclusive spoolLock, clean abandoned `.tmp` crash files plus already-subsumed
+      // or already-absorbed `.drop` files before checking capacity against the 64-file cap.
+      cleanupSpoolArtifacts(spoolDir, pluginDataDir)
       const allFiles = readdirSync(spoolDir)
       if (allFiles.filter(name => name.endsWith('.drop')).length >= 2) {
-        compactOverflowDrops(spoolDir, ts)
+        compactOverflowDrops(spoolDir, ts, pluginDataDir)
       }
       const postRecoverFiles = readdirSync(spoolDir)
       const jsonFiles = postRecoverFiles.filter(name => name.endsWith('.json')).sort()
       const activeDropCount = postRecoverFiles.filter(name => name.endsWith('.drop')).length
       if (jsonFiles.length + activeDropCount >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
-        // Reserve 1 compacted `.drop` slot + 1 incoming `.json` slot so total `.json` + `.drop`
-        // NEVER exceeds CLAUDE_NOTIFY_SPOOL_MAX_FILES across concurrent writers or crashes.
+        // Reserve 1 compacted `.drop` slot + 1 incoming `.json` slot so total directory
+        // entries NEVER exceeds CLAUDE_NOTIFY_SPOOL_MAX_FILES across concurrent writers or crashes.
         const keepJson = Math.max(0, CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2)
         const toDrop = jsonFiles.slice(0, Math.max(1, jsonFiles.length - keepJson))
         for (const name of toDrop) {
@@ -978,7 +981,7 @@ export function enqueueWake({
             droppedOverflow += 1
           } catch { /* ignore */ }
         }
-        compactOverflowDrops(spoolDir, ts)
+        compactOverflowDrops(spoolDir, ts, pluginDataDir)
       }
     } catch { /* ignore */ }
 
@@ -1226,13 +1229,13 @@ function readSpoolEntries(spoolDir) {
   return entries
 }
 
-function readOverflowDrops(spoolDir) {
-  if (!existsSync(spoolDir)) return { count: 0, files: [] }
+function readOverflowDrops(spoolDir, { absorbedSet = new Set() } = {}) {
+  if (!existsSync(spoolDir)) return { count: 0, files: [], tokens: [], staleFiles: [] }
   let names = []
   try {
     names = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).sort()
   } catch {
-    return { count: 0, files: [] }
+    return { count: 0, files: [], tokens: [], staleFiles: [] }
   }
   const records = []
   const subsumed = new Set()
@@ -1245,7 +1248,13 @@ function readOverflowDrops(spoolDir) {
         try { unlinkSync(filePath) } catch { /* ignore */ }
         continue
       }
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+      const token = `${name}#${info.dev}:${info.ino}`
+      let parsed = null
+      try {
+        parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+      } catch {
+        parsed = null
+      }
       const n = Number(parsed?.dropped)
       const count = Number.isSafeInteger(n) && n > 0 ? n : 1
       if (Array.isArray(parsed?.subsumed)) {
@@ -1253,34 +1262,43 @@ function readOverflowDrops(spoolDir) {
           if (typeof oldName === 'string') subsumed.add(oldName)
         }
       }
-      records.push({ name, count })
+      records.push({ name, filePath, token, count })
       filePaths.push(filePath)
-    } catch {
-      records.push({ name, count: 1 })
-      filePaths.push(filePath)
-    }
+    } catch { /* ignore vanishing file */ }
   }
   let count = 0
-  const subsumedPaths = []
+  const staleFiles = []
+  const activeTokens = []
   for (const rec of records) {
-    if (subsumed.has(rec.name)) {
-      subsumedPaths.push(join(spoolDir, rec.name))
+    if (subsumed.has(rec.name) || absorbedSet.has(rec.token)) {
+      staleFiles.push(rec.filePath)
     } else {
       count += rec.count
+      activeTokens.push(rec.token)
     }
   }
-  return { count, files: filePaths, subsumedFiles: subsumedPaths }
+  return { count, files: filePaths, tokens: activeTokens, staleFiles }
 }
 
-function cleanupSubsumedDrops(spoolDir) {
-  const { subsumedFiles } = readOverflowDrops(spoolDir)
-  if (subsumedFiles.length > 0) {
-    unlinkFilePaths(subsumedFiles)
+function cleanupSpoolArtifacts(spoolDir, pluginDataDir) {
+  if (!existsSync(spoolDir)) return
+  try {
+    for (const name of readdirSync(spoolDir)) {
+      if (name.endsWith('.tmp')) {
+        try { unlinkSync(join(spoolDir, name)) } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+  const rawStatus = readClaudeNotifyStatusRaw(pluginDataDir)
+  const absorbedSet = new Set(Array.isArray(rawStatus?.last_absorbed_drops) ? rawStatus.last_absorbed_drops : [])
+  const { staleFiles } = readOverflowDrops(spoolDir, { absorbedSet })
+  if (staleFiles.length > 0) {
+    unlinkFilePaths(staleFiles)
   }
 }
 
-function compactOverflowDrops(spoolDir, ts) {
-  cleanupSubsumedDrops(spoolDir)
+function compactOverflowDrops(spoolDir, ts, pluginDataDir) {
+  cleanupSpoolArtifacts(spoolDir, pluginDataDir)
   const current = readOverflowDrops(spoolDir)
   if (current.files.length < 2) return
   // Overwrite primaryDropPath in place atomically (+0 files) and mark sibling `.drop`
@@ -1406,6 +1424,7 @@ export async function drainSpool({
   sendSocketFn = sendViaClaudeSocket,
   sendCliFn = sendViaClaudeCli,
   scheduleDelayedDrainFn = null,
+  spoolWaitMs = 400,
   nowMs = () => Date.now(),
   alive = isPidAlive,
 } = {}) {
@@ -1427,6 +1446,7 @@ export async function drainSpool({
   let lastOutcome = { ok: true, skipped: true, reason: 'empty_spool' }
   let deferredDelayMs = null
   let uninstalledAbort = false
+  let spoolLockBusy = false
 
   const hasPendingSpoolFiles = () => {
     try {
@@ -1458,9 +1478,14 @@ export async function drainSpool({
         : CLAUDE_NOTIFY_HOURLY_CAP
 
       const commitUnderSpoolLock = (extraDrops, onCommit) => {
-        const sLock = acquireSpoolLock(pluginDataDir, { nowMs, alive })
+        const sLock = acquireSpoolLock(pluginDataDir, { waitMs: spoolWaitMs, nowMs, alive })
         if (!sLock.acquired) {
-          uninstalledAbort = isUninstallRequested(pluginDataDir, { hadConfig })
+          if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+            uninstalledAbort = true
+          } else {
+            spoolLockBusy = true
+            lastOutcome = { ok: false, reason: 'spool_lock_busy' }
+          }
           return false
         }
         try {
@@ -1469,10 +1494,12 @@ export async function drainSpool({
             return false
           }
           const statusNow = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
-          const overflowNow = readOverflowDrops(spoolDir)
+          const absorbedSet = new Set(Array.isArray(statusNow.last_absorbed_drops) ? statusNow.last_absorbed_drops : [])
+          const overflowNow = readOverflowDrops(spoolDir, { absorbedSet })
           const baseDroppedNow = Number.isSafeInteger(statusNow.dropped_count) ? statusNow.dropped_count : 0
           const finalDroppedCount = baseDroppedNow + overflowNow.count + extraDrops
-          onCommit({ statusNow, overflowNow, finalDroppedCount })
+          const nextAbsorbedDrops = [...new Set([...absorbedSet, ...overflowNow.tokens])].slice(-32)
+          onCommit({ statusNow, overflowNow, finalDroppedCount, nextAbsorbedDrops })
           unlinkFilePaths(overflowNow.files)
           return true
         } finally {
@@ -1486,20 +1513,22 @@ export async function drainSpool({
           break
         }
         touchDrainLock(lock.lockPath, nowMs)
-        const sReadLock = acquireSpoolLock(pluginDataDir, { nowMs, alive })
+        const sReadLock = acquireSpoolLock(pluginDataDir, { waitMs: spoolWaitMs, nowMs, alive })
+        if (!sReadLock.acquired) {
+          spoolLockBusy = true
+          lastOutcome = { ok: false, skipped: true, reason: 'spool_lock_busy' }
+          break
+        }
         let entries = []
-        if (sReadLock.acquired) {
-          try {
-            if (isUninstallRequested(pluginDataDir, { hadConfig })) {
-              uninstalledAbort = true
-              break
-            }
-            entries = readSpoolEntries(spoolDir)
-          } finally {
-            releaseSpoolLock(sReadLock.lockPath, sReadLock.nonce, sReadLock.dev, sReadLock.ino)
+        try {
+          if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+            uninstalledAbort = true
+            break
           }
-        } else {
+          cleanupSpoolArtifacts(spoolDir, pluginDataDir)
           entries = readSpoolEntries(spoolDir)
+        } finally {
+          releaseSpoolLock(sReadLock.lockPath, sReadLock.nonce, sReadLock.dev, sReadLock.ino)
         }
         const status = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
         const lastSeqByRoom = { ...(status.last_seq_by_room ?? {}) }
@@ -1509,7 +1538,7 @@ export async function drainSpool({
           .filter(ts => Number.isFinite(ts) && tsNow - ts < ONE_HOUR_MS)
 
         if (entries.length === 0) {
-          commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount }) => {
+          commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount, nextAbsorbedDrops }) => {
             if (overflowNow.count > 0) {
               writeClaudeNotifyStatus(pluginDataDir, {
                 version: 1,
@@ -1519,6 +1548,7 @@ export async function drainSpool({
                 hourly_timestamps: hourlyTimestamps,
                 last_wake_by_target: lastWakeByTarget,
                 last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+                last_absorbed_drops: nextAbsorbedDrops,
               })
             }
           })
@@ -1527,7 +1557,7 @@ export async function drainSpool({
 
         const coalesced = coalesceBatch(entries.map(e => e.event), lastSeqByRoom)
         if (coalesced.length === 0) {
-          commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount }) => {
+          const committed = commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount, nextAbsorbedDrops }) => {
             unlinkSpoolEntries(entries)
             if (overflowNow.count > 0) {
               writeClaudeNotifyStatus(pluginDataDir, {
@@ -1538,10 +1568,11 @@ export async function drainSpool({
                 hourly_timestamps: hourlyTimestamps,
                 last_wake_by_target: lastWakeByTarget,
                 last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+                last_absorbed_drops: nextAbsorbedDrops,
               })
             }
           })
-          if (uninstalledAbort) break
+          if (!committed || uninstalledAbort || spoolLockBusy) break
           lastOutcome = { ok: true, skipped: true, reason: 'deduped' }
           continue
         }
@@ -1552,7 +1583,7 @@ export async function drainSpool({
           const remainingMs = Math.max(50, cooldownMs - (tsNow - lastTargetWake))
           deferredDelayMs = remainingMs
           lastOutcome = { ok: true, skipped: true, reason: 'cooldown_active', deferred_ms: remainingMs }
-          commitUnderSpoolLock(0, ({ finalDroppedCount }) => {
+          commitUnderSpoolLock(0, ({ finalDroppedCount, nextAbsorbedDrops }) => {
             writeClaudeNotifyStatus(pluginDataDir, {
               version: 1,
               updated_at: new Date(tsNow).toISOString(),
@@ -1561,6 +1592,7 @@ export async function drainSpool({
               hourly_timestamps: hourlyTimestamps,
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              last_absorbed_drops: nextAbsorbedDrops,
             })
           })
           // Leave spool files intact for the trailing-edge drain after cooldown!
@@ -1568,7 +1600,7 @@ export async function drainSpool({
         }
 
         if (hourlyTimestamps.length >= hourlyCap) {
-          commitUnderSpoolLock(entries.length, ({ finalDroppedCount }) => {
+          const committed = commitUnderSpoolLock(entries.length, ({ finalDroppedCount, nextAbsorbedDrops }) => {
             unlinkSpoolEntries(entries)
             lastOutcome = { ok: true, skipped: true, reason: 'hourly_cap_reached', dropped_count: finalDroppedCount }
             writeClaudeNotifyStatus(pluginDataDir, {
@@ -1579,9 +1611,10 @@ export async function drainSpool({
               hourly_timestamps: hourlyTimestamps,
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              last_absorbed_drops: nextAbsorbedDrops,
             })
           })
-          if (uninstalledAbort) break
+          if (!committed || uninstalledAbort || spoolLockBusy) break
           continue
         }
 
@@ -1661,7 +1694,7 @@ export async function drainSpool({
 
         const finishedAt = nowMs()
         if (result.ok) {
-          commitUnderSpoolLock(0, ({ finalDroppedCount }) => {
+          const committed = commitUnderSpoolLock(0, ({ finalDroppedCount, nextAbsorbedDrops }) => {
             unlinkSpoolEntries(entries)
             deliveredCount += 1
             hourlyTimestamps.push(finishedAt)
@@ -1688,9 +1721,10 @@ export async function drainSpool({
               hourly_timestamps: hourlyTimestamps,
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              last_absorbed_drops: nextAbsorbedDrops,
             })
           })
-          if (uninstalledAbort) break
+          if (!committed || uninstalledAbort || spoolLockBusy) break
           continue
         }
 
@@ -1702,7 +1736,7 @@ export async function drainSpool({
         if (retryable.length > 0) {
           // Persist one coalesced retry batch per retryable room before unlinking old
           // entries so transient failures never drop fresh events alongside an exhausted batch.
-          commitUnderSpoolLock(extraDrops, ({ finalDroppedCount }) => {
+          commitUnderSpoolLock(extraDrops, ({ finalDroppedCount, nextAbsorbedDrops }) => {
             for (const item of retryable) {
               const base = `${String(finishedAt).padStart(15, '0')}-${process.pid}-${randomUUID()}`
               const tmpRetry = join(spoolDir, `${base}.tmp`)
@@ -1748,13 +1782,13 @@ export async function drainSpool({
               hourly_timestamps: hourlyTimestamps,
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              last_absorbed_drops: nextAbsorbedDrops,
             })
           })
-          if (uninstalledAbort) break
           break
         }
 
-        commitUnderSpoolLock(extraDrops, ({ finalDroppedCount }) => {
+        const committed = commitUnderSpoolLock(extraDrops, ({ finalDroppedCount, nextAbsorbedDrops }) => {
           unlinkSpoolEntries(entries)
           lastOutcome = {
             ok: false,
@@ -1774,9 +1808,10 @@ export async function drainSpool({
             hourly_timestamps: hourlyTimestamps,
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+            last_absorbed_drops: nextAbsorbedDrops,
           })
         })
-        if (uninstalledAbort) break
+        if (!committed || uninstalledAbort || spoolLockBusy) break
       }
     } finally {
       releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)
@@ -1784,6 +1819,9 @@ export async function drainSpool({
 
     if (uninstalledAbort) {
       return { ok: false, skipped: true, reason: 'uninstalled', delivered_batches: deliveredCount }
+    }
+    if (spoolLockBusy) {
+      return { ...lastOutcome, delivered_batches: deliveredCount }
     }
     if (deferredDelayMs !== null) {
       if (typeof scheduleDelayedDrainFn === 'function') {

@@ -35,6 +35,7 @@ import { runHookCommand } from '../server/cli/hook-commands.mjs'
 import { main as runCliMain } from '../server/cli/agent-room.mjs'
 import {
   acquireDrainLock,
+  acquireSpoolLock,
   buildClaudeCliArgs,
   captureNonSecretEnvSnapshot,
   claudeNotifySpoolDir,
@@ -48,6 +49,7 @@ import {
   parseStreamJsonDelivery,
   readClaudeNotifyStatus,
   releaseDrainLock,
+  releaseSpoolLock,
   sanitizeMetadataField,
   sendViaClaudeCli,
   sendViaClaudeSocket,
@@ -1274,4 +1276,105 @@ test('concurrent cross-process enqueueWake and mid-compaction crash recovery str
   assert.equal(procNames.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true, `total files ${procNames.length} exceeded cap`)
   assert.equal(procDrop.length, 1, 'concurrent overflow must compact into 1 .drop file')
   assert.equal(readClaudeNotifyStatus(procPd).dropped_count, (workers * perWorker) - procJson.length)
+})
+
+test('spoolLock contention fails closed with zero duplicate sends, and crash recovery prevents .drop double-count and abandoned .tmp growth', async t => {
+  const { runClaudeNotifyInstall, runClaudeNotifyUninstall } = await import('../server/cli/claude-notify-commands.mjs')
+
+  // 1. Spool lock contention across send completion stops immediately with zero replay
+  const lockDir = makeTempDir(t, 'cn-spool-busy-')
+  const lockPd = join(lockDir, 'pdata')
+  mkdirSync(lockPd, { mode: 0o700 })
+  writeClaudeNotifyConfig(lockPd, { target: 'alpha', cooldown_ms: 0 })
+  enqueueWake({ pluginDataDir: lockPd, roomId: 'r-once', seq: 1, trusted: true })
+
+  let sendCount = 0
+  let heldSpoolLock = null
+  const busyDrain = await drainSpool({
+    pluginDataDir: lockPd,
+    spoolWaitMs: 30,
+    listLiveSessions: () => [{ session_name: 'alpha', session_id: 'sid-a', socket_path: '/tmp/a.sock', token: 'tok' }],
+    sendSocketFn: async () => {
+      sendCount += 1
+      heldSpoolLock = acquireSpoolLock(lockPd, { waitMs: 30 })
+      assert.equal(heldSpoolLock.acquired, true)
+      return { ok: true, transport: 'uds', acked: false, durationMs: 1 }
+    },
+  })
+  assert.equal(busyDrain.ok, false)
+  assert.equal(busyDrain.reason, 'spool_lock_busy')
+  assert.equal(sendCount, 1, 'failed commit under busy spoolLock MUST NOT replay a successful wake')
+
+  // install & uninstall also fail closed without mutating protected files while spoolLock is held
+  const busyInstall = runClaudeNotifyInstall(['--target', 'beta', '--plugin-data', lockPd], {
+    pluginDataDir: lockPd,
+    spoolWaitMs: 30,
+    env: process.env,
+  })
+  assert.equal(busyInstall.status, 'refusal')
+  assert.equal(busyInstall.code, 'spool_lock_busy')
+
+  const busyUninstall = await runClaudeNotifyUninstall(['--plugin-data', lockPd], {
+    pluginDataDir: lockPd,
+    spoolWaitMs: 30,
+    waitMs: 50,
+  })
+  assert.equal(busyUninstall.status, 'refusal')
+  assert.equal(busyUninstall.code, 'spool_lock_busy')
+  assert.equal(existsSync(claudeNotifyUninstalledPath(lockPd)), false, 'refused uninstall must not leave tombstone')
+  assert.equal(existsSync(claudeNotifySpoolDir(lockPd)), true, 'refused uninstall must preserve spool')
+  assert.equal(releaseSpoolLock(heldSpoolLock.lockPath, heldSpoolLock.nonce, heldSpoolLock.dev, heldSpoolLock.ino), true)
+
+  // 2. Status-before-drop-unlink crash recovery (idempotent drop absorption)
+  const idemDir = makeTempDir(t, 'cn-drop-idem-')
+  const idemPd = join(idemDir, 'pdata')
+  const idemSpool = claudeNotifySpoolDir(idemPd)
+  mkdirSync(idemSpool, { recursive: true, mode: 0o700 })
+  writeClaudeNotifyConfig(idemPd, { target: 'alpha', cooldown_ms: 0 })
+  const dropFilePath = join(idemSpool, '000000000000100-1-unlinked.drop')
+  writeFileSync(dropFilePath, `${JSON.stringify({ dropped: 4 })}\n`, { mode: 0o600 })
+  const dStat = lstatSync(dropFilePath)
+  const dropToken = `000000000000100-1-unlinked.drop#${dStat.dev}:${dStat.ino}`
+  writeFileSync(claudeNotifyStatusPath(idemPd), `${JSON.stringify({
+    version: 1,
+    updated_at: new Date().toISOString(),
+    last_result: { ok: true },
+    dropped_count: 7,
+    hourly_timestamps: [],
+    last_wake_by_target: {},
+    last_seq_by_room: {},
+    last_absorbed_drops: [dropToken],
+  })}\n`, { mode: 0o600 })
+
+  // Even with un-unlinked .drop still present, readClaudeNotifyStatus MUST NOT double-count (+4)
+  assert.equal(readClaudeNotifyStatus(idemPd).dropped_count, 7)
+  // Running drainSpool absorbs 0 additional drops, cleans the leftover .drop, and keeps exact dropped_count === 7
+  enqueueWake({ pluginDataDir: idemPd, roomId: 'r-idem', seq: 1, trusted: true })
+  const idemDrain = await drainSpool({
+    pluginDataDir: idemPd,
+    listLiveSessions: () => [{ session_name: 'alpha', session_id: 'sid-a', socket_path: '/tmp/a.sock', token: 'tok' }],
+    sendSocketFn: async () => ({ ok: true, transport: 'uds', acked: false, durationMs: 1 }),
+  })
+  assert.equal(idemDrain.ok, true)
+  assert.equal(existsSync(dropFilePath), false)
+  assert.equal(readClaudeNotifyStatus(idemPd).dropped_count, 7)
+
+  // 3. Before-rename abandoned `.tmp` crash recovery keeps total directory entries <= 64
+  const tmpDir = makeTempDir(t, 'cn-abandoned-tmp-')
+  const tmpPd = join(tmpDir, 'pdata')
+  const tmpSpool = claudeNotifySpoolDir(tmpPd)
+  mkdirSync(tmpSpool, { recursive: true, mode: 0o700 })
+  for (let i = 1; i <= CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2; i += 1) {
+    writeFileSync(join(tmpSpool, `${String(1000 + i).padStart(15, '0')}-1-${i}.json`), JSON.stringify({
+      room_id: 'r-tmp', seq: i, event_kind: 'message', from_address: 'alice', trusted: true,
+    }) + '\n', { mode: 0o600 })
+  }
+  writeFileSync(join(tmpSpool, '000000000000100-1-primary.drop'), `${JSON.stringify({ dropped: 2 })}\n`, { mode: 0o600 })
+  for (let i = 1; i <= 3; i += 1) {
+    writeFileSync(join(tmpSpool, `agg-abandoned-${i}.tmp`), '{"dropped":99}\n', { mode: 0o600 })
+  }
+  enqueueWake({ pluginDataDir: tmpPd, roomId: 'r-tmp', seq: 999, fromAddress: 'alice', trusted: true })
+  const afterNames = readdirSync(tmpSpool)
+  assert.equal(afterNames.some(n => n.endsWith('.tmp')), false, 'abandoned .tmp files must be cleaned under spoolLock')
+  assert.equal(afterNames.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true, 'total spool entries must remain bounded <= 64')
 })

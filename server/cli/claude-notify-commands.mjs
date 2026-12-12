@@ -132,7 +132,7 @@ function spawnDetachedDrain({ effectiveDir, env = process.env, delayMs = 0, spaw
   child.unref?.()
 }
 
-export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.env } = {}) {
+export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.env, spoolWaitMs = 400, alive } = {}) {
   const parsed = parseArgs(tokens, {
     booleanFlags: ['--force', '--i-understand-autonomous-wake'],
     valueFlags: ['--plugin-data', '--target', '--model', '--effort', '--permission-mode', '--cooldown-ms', '--hourly-cap', '--claude-path'],
@@ -210,7 +210,13 @@ export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.en
 
   ensurePrivateDirectory(resolvedPluginData)
 
-  const installSpoolLock = acquireSpoolLock(resolvedPluginData)
+  const installSpoolLock = acquireSpoolLock(resolvedPluginData, {
+    waitMs: spoolWaitMs,
+    ...(alive ? { alive } : {}),
+  })
+  if (!installSpoolLock.acquired) {
+    return refusal('install', 'spool_lock_busy', 'claude-notify spool lock is busy; retry install')
+  }
   try {
     try {
       const uninstalledPath = claudeNotifyUninstalledPath(resolvedPluginData)
@@ -268,6 +274,7 @@ export async function runClaudeNotifyUninstall(tokens, {
   pluginDataDir,
   waitMs = 2500,
   pollMs = 40,
+  spoolWaitMs = 400,
   alive,
 } = {}) {
   const parsed = parseArgs(tokens, { valueFlags: ['--plugin-data'] })
@@ -278,38 +285,40 @@ export async function runClaudeNotifyUninstall(tokens, {
   if (!dirCheck.ok) return dirCheck.outcome
   const resolvedPluginData = dirCheck.dir
 
-  // 1. Remove hooks + claude-notify config first so no new enqueue/drain starts.
-  const notify = readRawNotifyConfig(resolvedPluginData)
-  let removedNotify = false
-  let preservedForeignNotify = false
-  if (notify.exists) {
-    if (notify.doc?.ownership === CLAUDE_NOTIFY_OWNERSHIP_MARKER) {
-      unlinkSync(notify.path)
-      removedNotify = true
-    } else {
-      preservedForeignNotify = true
-    }
-  }
-
-  const cfgPath = claudeNotifyConfigPath(resolvedPluginData)
-  let removedConfig = false
-  if (existsSync(cfgPath)) {
-    unlinkSync(cfgPath)
-    removedConfig = true
-  }
-
-  // 2. Persist uninstall tombstone (until next `install`) & signal active drain/CLI workers under spoolLock.
+  // 1. Serialize under spoolLock first (when dir exists), then remove hooks/config and persist tombstones.
   const uninstallMarkerPath = claudeNotifyUninstallingPath(resolvedPluginData)
   const uninstalledTombstonePath = claudeNotifyUninstalledPath(resolvedPluginData)
+  let removedNotify = false
+  let preservedForeignNotify = false
+  let removedConfig = false
+
   if (existsSync(resolvedPluginData)) {
-    const tombstoneLock = acquireSpoolLock(resolvedPluginData)
+    const tombstoneLock = acquireSpoolLock(resolvedPluginData, {
+      waitMs: spoolWaitMs,
+      ...(alive ? { alive } : {}),
+    })
+    if (!tombstoneLock.acquired) {
+      return refusal('uninstall', 'spool_lock_busy', 'claude-notify spool lock is busy; retry uninstall')
+    }
     try {
+      const notify = readRawNotifyConfig(resolvedPluginData)
+      if (notify.exists) {
+        if (notify.doc?.ownership === CLAUDE_NOTIFY_OWNERSHIP_MARKER) {
+          unlinkSync(notify.path)
+          removedNotify = true
+        } else {
+          preservedForeignNotify = true
+        }
+      }
+      const cfgPath = claudeNotifyConfigPath(resolvedPluginData)
+      if (existsSync(cfgPath)) {
+        unlinkSync(cfgPath)
+        removedConfig = true
+      }
       atomicWriteJson(uninstalledTombstonePath, { uninstalled: true, pid: process.pid, at: Date.now() })
       atomicWriteJson(uninstallMarkerPath, { uninstalling: true, pid: process.pid, at: Date.now() })
     } finally {
-      if (tombstoneLock.acquired) {
-        releaseSpoolLock(tombstoneLock.lockPath, tombstoneLock.nonce, tombstoneLock.dev, tombstoneLock.ino)
-      }
+      releaseSpoolLock(tombstoneLock.lockPath, tombstoneLock.nonce, tombstoneLock.dev, tombstoneLock.ino)
     }
   }
 
@@ -334,9 +343,24 @@ export async function runClaudeNotifyUninstall(tokens, {
     )
   }
 
-  // 3. Remove status, spool, and isolated cwd under both drainLock and spoolLock.
+  // 3. Remove status, spool, and isolated cwd only after acquiring BOTH drainLock and spoolLock.
   try {
-    const cleanupSpoolLock = acquireSpoolLock(resolvedPluginData)
+    const cleanupSpoolLock = acquireSpoolLock(resolvedPluginData, {
+      waitMs: spoolWaitMs,
+      ...(alive ? { alive } : {}),
+    })
+    if (!cleanupSpoolLock.acquired) {
+      return refusal(
+        'uninstall',
+        'spool_lock_busy',
+        'claude-notify spool lock is busy during cleanup; retry uninstall',
+        {
+          removed_config: removedConfig,
+          removed_notify_config: removedNotify,
+          preserved_foreign_notify_config: preservedForeignNotify,
+        },
+      )
+    }
     try {
       for (const stalePath of [
         claudeNotifyStatusPath(resolvedPluginData),
@@ -350,9 +374,7 @@ export async function runClaudeNotifyUninstall(tokens, {
         try { if (existsSync(staleDir)) rmSync(staleDir, { recursive: true, force: true }) } catch { /* ignore */ }
       }
     } finally {
-      if (cleanupSpoolLock.acquired) {
-        releaseSpoolLock(cleanupSpoolLock.lockPath, cleanupSpoolLock.nonce, cleanupSpoolLock.dev, cleanupSpoolLock.ino)
-      }
+      releaseSpoolLock(cleanupSpoolLock.lockPath, cleanupSpoolLock.nonce, cleanupSpoolLock.dev, cleanupSpoolLock.ino)
     }
   } finally {
     releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)
