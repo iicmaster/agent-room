@@ -421,23 +421,31 @@ export async function runClaudeNotifySend(tokens, {
   }
   if (!result || !result.ok) {
     const udsReason = result ? result.reason : socketMatch.reason
-    const claudePath = env?.CLAUDE_BIN || config.claude_path || resolveClaudeBinary(env)
-    if (!claudePath) {
-      return refusal('send', udsReason || 'claude_binary_missing', 'no live UDS socket matched and claude binary was not found')
-    }
     const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
     const expectedCandidates = target
       ? [target]
       : (socketMatch.matched
         ? [socketMatch.matched.session_name, socketMatch.matched.session_id].filter(Boolean)
         : [])
+    if (expectedCandidates.length === 0) {
+      return refusal(
+        'send',
+        udsReason || 'target_unverified',
+        'no deterministic target is configured or matched; pass --target <name> or run inside a Claude session with SessionStart socket capture',
+        { uds_fallback_reason: udsReason },
+      )
+    }
+    const claudePath = env?.CLAUDE_BIN || config.claude_path || resolveClaudeBinary(env)
+    if (!claudePath) {
+      return refusal('send', udsReason || 'claude_binary_missing', 'no live UDS socket matched and claude binary was not found')
+    }
     const cliResult = await sendCliFn({
       claudePath,
       pluginDataDir: effectiveDir,
       model: parsed.options['--model'] ?? config.model ?? CLAUDE_NOTIFY_DEFAULT_MODEL,
       effort: config.effort ?? CLAUDE_NOTIFY_DEFAULT_EFFORT,
       target: boundTarget,
-      expectedTarget: expectedCandidates.length > 0 ? expectedCandidates : boundTarget,
+      expectedTarget: expectedCandidates,
       wakeText,
       permissionMode: config.permission_mode ?? null,
       allowAutonomousWake: config.allow_autonomous_wake === true,
@@ -543,17 +551,21 @@ async function readBoundedInput(input, maxBytes = CLIENT_CONFIG_MAX_BYTES) {
 export async function runClaudeNotifyGuard({ input = process.stdin, env = process.env } = {}) {
   const rawTargets = env?.AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS
   let allowedTargets = []
-  if (typeof rawTargets === 'string' && rawTargets.trim().length > 0) {
-    try {
-      const parsedTargets = JSON.parse(rawTargets)
-      if (!Array.isArray(parsedTargets)) {
-        return usage('guard', 'claude-notify guard blocked: invalid_allowed_targets')
-      }
-      allowedTargets = parsedTargets
-    } catch {
-      return usage('guard', 'claude-notify guard blocked: invalid_allowed_targets')
-    }
+  if (typeof rawTargets !== 'string' || rawTargets.trim().length === 0) {
+    return usage('guard', 'claude-notify guard blocked: target_unverified')
   }
+  try {
+    const parsedTargets = JSON.parse(rawTargets)
+    if (!Array.isArray(parsedTargets) || parsedTargets.length === 0) {
+      return usage('guard', 'claude-notify guard blocked: target_unverified')
+    }
+    allowedTargets = parsedTargets
+  } catch {
+    return usage('guard', 'claude-notify guard blocked: invalid_allowed_targets')
+  }
+  const expectedMessageSha256 = typeof env?.AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256 === 'string' && env.AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256.length > 0
+    ? env.AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256
+    : null
   const rawInput = await readBoundedInput(input)
   if (!rawInput.ok) {
     return usage('guard', `claude-notify guard blocked: ${rawInput.reason}`)
@@ -570,7 +582,12 @@ export async function runClaudeNotifyGuard({ input = process.stdin, env = proces
   const sendMarkerPath = typeof env?.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER === 'string' && env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER.length > 0
     ? env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER
     : null
-  const decision = evaluateSendMessageGuard({ toolInput, allowedTargets, sendMarkerPath })
+  const decision = evaluateSendMessageGuard({
+    toolInput,
+    allowedTargets,
+    expectedMessageSha256,
+    sendMarkerPath,
+  })
   if (!decision.allow) {
     return usage('guard', `claude-notify guard blocked: ${decision.reason}`)
   }

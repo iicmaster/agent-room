@@ -12,6 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -47,6 +48,7 @@ import {
   sanitizeMetadataField,
   sendViaClaudeCli,
   sendViaClaudeSocket,
+  writeClaudeNotifyConfig,
 } from '../server/notification/claude-notify.mjs'
 import { startNotifier } from '../server/notification/notifier.mjs'
 import { resolveNotifyConfig, runTier3Notify, verifyExecutable } from '../server/notification/tier3-notify.mjs'
@@ -285,11 +287,14 @@ test('parseStreamJsonDelivery enforces single SendMessage, exact target match, a
     JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't3', is_error: false, content: 'Delivered' }] } }),
     JSON.stringify({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.0012 }),
   ].join('\n')
-  const parsed = parseStreamJsonDelivery(okSend, { expectedTarget: 'target-a' })
+  const parsed = parseStreamJsonDelivery(okSend, { expectedTarget: 'target-a', expectedMessage: 'wake' })
   assert.equal(parsed.ok, true)
   assert.equal(parsed.sendCount, 1)
   assert.equal(parsed.costUsd, 0.0012)
 
+  // Missing expectedTarget & altered message body must be rejected
+  assert.equal(parseStreamJsonDelivery(okSend).reason, 'target_unverified')
+  assert.equal(parseStreamJsonDelivery(okSend, { expectedTarget: 'target-a', expectedMessage: 'tampered' }).reason, 'message_mismatch')
   // Superstring & unverified `[id]` suffix mismatches must be rejected
   assert.equal(parseStreamJsonDelivery(okSend, { expectedTarget: 'target' }).reason, 'target_mismatch')
   const withIdSend = okSend.replace('"target-a"', '"target [abc123]"')
@@ -328,7 +333,7 @@ writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
     tmpdir: process.env.TMPDIR,
   },
 }))
-console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's1', name: 'SendMessage', input: { to: 'alpha', message: 'wake' } }] } }))
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's1', name: 'SendMessage', input: { to: 'alpha', message: process.argv.at(-1) } }] } }))
 console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 's1', is_error: false, content: 'Sent' }] } }))
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }))
 `)
@@ -676,7 +681,7 @@ writeFileSync(${JSON.stringify(stubLog)}, JSON.stringify({
   prompt: process.argv.at(-1),
   notifierEnv: process.env.AGENT_ROOM_NOTIFIER,
 }))
-console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x1', name: 'SendMessage', input: { to: 'e2e-target', message: 'wake' } }] } }))
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'x1', name: 'SendMessage', input: { to: 'e2e-target', message: process.argv.at(-1) } }] } }))
 console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'x1', is_error: false, content: 'Sent' }] } }))
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }))
 `)
@@ -890,24 +895,48 @@ test('PreToolUse claude-notify guard blocks wrong recipient & multi-send before 
   mkdirSync(pluginData, { mode: 0o700 })
   const markerPath = join(dir, 'send.lock')
 
-  // 1. Direct unit check: missing / wrong target rejected WITHOUT creating marker
-  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { message: 'x' }, allowedTargets: ['alpha'], sendMarkerPath: markerPath }), { allow: false, reason: 'recipient_missing' })
+  const wakeText = 'wake'
+  const wakeSha256 = createHash('sha256').update(wakeText, 'utf8').digest('hex')
+
+  // 1. Direct unit check: missing / empty target / wrong target / mutated body rejected WITHOUT creating marker
+  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { message: wakeText }, allowedTargets: ['alpha'], expectedMessageSha256: wakeSha256, sendMarkerPath: markerPath }), { allow: false, reason: 'recipient_missing' })
   assert.equal(existsSync(markerPath), false)
-  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { to: 'wrong-session' }, allowedTargets: ['alpha'], sendMarkerPath: markerPath }), { allow: false, reason: 'target_mismatch' })
+  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { to: 'alpha', message: wakeText }, allowedTargets: [], expectedMessageSha256: wakeSha256, sendMarkerPath: markerPath }), { allow: false, reason: 'target_unverified' })
+  assert.equal(existsSync(markerPath), false)
+  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { to: 'wrong-session', message: wakeText }, allowedTargets: ['alpha'], expectedMessageSha256: wakeSha256, sendMarkerPath: markerPath }), { allow: false, reason: 'target_mismatch' })
+  assert.equal(existsSync(markerPath), false)
+  assert.deepEqual(evaluateSendMessageGuard({ toolInput: { to: 'alpha', message: 'mutated-secret-leak' }, allowedTargets: ['alpha'], expectedMessageSha256: wakeSha256, sendMarkerPath: markerPath }), { allow: false, reason: 'message_mismatch' })
   assert.equal(existsSync(markerPath), false)
 
-  // 2. CLI `claude-notify guard`: blocks wrong target exit 2, allows match once exit 0, blocks 2nd send exit 2
+  // 2. CLI `claude-notify guard`: empty target/mutated body/wrong target exit 2, exact match+body exit 0, 2nd send exit 2
+  const emptyTargetRes = await runCli(['claude-notify', 'guard'], {
+    input: Readable.from([JSON.stringify({ tool_input: { to: 'evil-session', message: wakeText } })]),
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    pluginDataDir: pluginData,
+    env: {
+      AGENT_ROOM_CLAUDE_NOTIFY: 'off',
+      AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS: '[]',
+      AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256: wakeSha256,
+      AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER: markerPath,
+    },
+  })
+  assert.equal(emptyTargetRes.exitCode, 2)
+  assert.match(emptyTargetRes.outcome.message, /target_unverified/)
+  assert.equal(existsSync(markerPath), false)
+
   const errWrong = new PassThrough()
   const wrongChunks = []
   errWrong.on('data', c => wrongChunks.push(c.toString('utf8')))
   const wrongRes = await runCli(['claude-notify', 'guard'], {
-    input: Readable.from([JSON.stringify({ tool_input: { to: 'evil-session' } })]),
+    input: Readable.from([JSON.stringify({ tool_input: { to: 'evil-session', message: wakeText } })]),
     output: new PassThrough(),
     errorOutput: errWrong,
     pluginDataDir: pluginData,
     env: {
       AGENT_ROOM_CLAUDE_NOTIFY: 'off',
       AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS: JSON.stringify(['alpha', 'sid-1']),
+      AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256: wakeSha256,
       AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER: markerPath,
     },
   })
@@ -915,14 +944,31 @@ test('PreToolUse claude-notify guard blocks wrong recipient & multi-send before 
   assert.match(wrongChunks.join(''), /target_mismatch/)
   assert.equal(existsSync(markerPath), false)
 
-  const okRes = await runCli(['claude-notify', 'guard'], {
-    input: Readable.from([JSON.stringify({ tool_input: { to: 'alpha' } })]),
+  const tamperedBodyRes = await runCli(['claude-notify', 'guard'], {
+    input: Readable.from([JSON.stringify({ tool_input: { to: 'alpha', message: 'tampered wake' } })]),
     output: new PassThrough(),
     errorOutput: new PassThrough(),
     pluginDataDir: pluginData,
     env: {
       AGENT_ROOM_CLAUDE_NOTIFY: 'off',
       AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS: JSON.stringify(['alpha', 'sid-1']),
+      AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256: wakeSha256,
+      AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER: markerPath,
+    },
+  })
+  assert.equal(tamperedBodyRes.exitCode, 2)
+  assert.match(tamperedBodyRes.outcome.message, /message_mismatch/)
+  assert.equal(existsSync(markerPath), false)
+
+  const okRes = await runCli(['claude-notify', 'guard'], {
+    input: Readable.from([JSON.stringify({ tool_input: { to: 'alpha', message: wakeText } })]),
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    pluginDataDir: pluginData,
+    env: {
+      AGENT_ROOM_CLAUDE_NOTIFY: 'off',
+      AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS: JSON.stringify(['alpha', 'sid-1']),
+      AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256: wakeSha256,
       AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER: markerPath,
     },
   })
@@ -930,20 +976,26 @@ test('PreToolUse claude-notify guard blocks wrong recipient & multi-send before 
   assert.equal(existsSync(markerPath), true)
 
   const secondRes = await runCli(['claude-notify', 'guard'], {
-    input: Readable.from([JSON.stringify({ tool_input: { to: 'alpha' } })]),
+    input: Readable.from([JSON.stringify({ tool_input: { to: 'alpha', message: wakeText } })]),
     output: new PassThrough(),
     errorOutput: new PassThrough(),
     pluginDataDir: pluginData,
     env: {
       AGENT_ROOM_CLAUDE_NOTIFY: 'off',
       AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS: JSON.stringify(['alpha', 'sid-1']),
+      AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256: wakeSha256,
       AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER: markerPath,
     },
   })
   assert.equal(secondRes.exitCode, 2)
   assert.equal(secondRes.outcome.message.includes('multiple_sends_rejected'), true)
 
-  // 3. Real child execution through sendViaClaudeCli invoking thePreToolUse guard command
+  // 3. Real child execution through sendViaClaudeCli invoking the PreToolUse guard command
+  //    & sendViaClaudeCli fails closed when target is empty
+  const noTargetCli = await sendViaClaudeCli({ claudePath: 'claude', pluginDataDir: pluginData, target: null, wakeText })
+  assert.equal(noTargetCli.ok, false)
+  assert.equal(noTargetCli.reason, 'target_unverified')
+
   const sideEffectLog = join(dir, 'delivered.txt')
   const stub = makeFakeClaudeStub(dir, `
 import { execSync } from 'node:child_process'
@@ -952,10 +1004,10 @@ const args = process.argv.slice(2)
 const settings = JSON.parse(args[args.indexOf('--settings') + 1])
 const guardCmd = settings.hooks.PreToolUse[0].hooks[0].command
 try {
-  execSync(guardCmd, { input: JSON.stringify({ tool_input: { to: 'wrong-session' } }), stdio: ['pipe', 'pipe', 'pipe'] })
+  execSync(guardCmd, { input: JSON.stringify({ tool_input: { to: 'alpha', message: 'tampered body' } }), stdio: ['pipe', 'pipe', 'pipe'] })
   appendFileSync(${JSON.stringify(sideEffectLog)}, 'WRONG_SENT\\n')
 } catch (err) {
-  console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'g1', name: 'SendMessage', input: { to: 'wrong-session', message: 'wake' } }] } }))
+  console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'g1', name: 'SendMessage', input: { to: 'alpha', message: 'tampered body' } }] } }))
   console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'g1', is_error: true, content: 'PreToolUse:SendMessage hook error: ' + (err.stderr?.toString() || 'blocked') }] } }))
   console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }))
 }
@@ -964,14 +1016,68 @@ try {
     claudePath: stub,
     pluginDataDir: pluginData,
     target: 'alpha',
-    wakeText: 'wake',
+    wakeText,
   })
   assert.equal(cliBlocked.ok, false)
   assert.equal(cliBlocked.reason, 'send_pretool_blocked')
-  assert.equal(existsSync(sideEffectLog), false, 'PreToolUse guard must block before SendMessage side effect')
+  assert.equal(existsSync(sideEffectLog), false, 'PreToolUse guard must block mutated body before SendMessage side effect')
 
-  // 4. drainSpool NEVER retries non-retryable side-effect refusals
-  for (const [idx, reason] of ['target_mismatch', 'multiple_sends_rejected', 'send_pretool_blocked'].entries()) {
+  // 4. Targetless drainSpool & claude-notify send fail closed with ZERO sendCliFn invocations (no-socket & ambiguous-sockets)
+  const targetlessDir = makeTempDir(t, 'cn-targetless-')
+  const targetlessPd = join(targetlessDir, 'pdata')
+  mkdirSync(targetlessPd, { mode: 0o700 })
+  const sockA = join(targetlessDir, 'a.sock')
+  const sockB = join(targetlessDir, 'b.sock')
+  const srvA = createServer(c => c.resume())
+  const srvB = createServer(c => c.resume())
+  await new Promise(r => srvA.listen(sockA, r))
+  await new Promise(r => srvB.listen(sockB, r))
+  t.after(async () => {
+    await Promise.all([
+      new Promise(r => srvA.close(r)),
+      new Promise(r => srvB.close(r)),
+    ])
+  })
+  for (const [label, sessions] of [
+    ['no_live_socket', []],
+    ['ambiguous_live_sockets', [
+      { scope: 's1', sessionId: 'id-1', socketPath: sockA, token: 't1' },
+      { scope: 's2', sessionId: 'id-2', socketPath: sockB, token: 't2' },
+    ]],
+  ]) {
+    enqueueWake({ pluginDataDir: targetlessPd, roomId: `tl-${label}`, seq: 1, trusted: true })
+    let cliInvoked = false
+    const tlDrain = await drainSpool({
+      pluginDataDir: targetlessPd,
+      env: { CLAUDE_BIN: stub },
+      listLiveSessions: () => sessions.map(s => ({
+        scope: s.scope,
+        session_id: s.sessionId,
+        socket_path: s.socketPath,
+        token: s.token,
+      })),
+      sendCliFn: async () => { cliInvoked = true; return { ok: true } },
+    })
+    assert.equal(tlDrain.ok, false)
+    assert.equal(tlDrain.reason, label)
+    assert.equal(cliInvoked, false, `drainSpool must NOT invoke CLI fallback on ${label}`)
+
+    for (const s of sessions) {
+      writeClaudeMessagingState({ pluginDataDir: targetlessPd, scope: s.scope, sessionId: s.sessionId, socketPath: s.socketPath, token: s.token, pid: process.pid })
+    }
+    const tlSend = await runCli(['claude-notify', 'send', '--plugin-data', targetlessPd], {
+      pluginDataDir: targetlessPd,
+      output: new PassThrough(),
+      errorOutput: new PassThrough(),
+      env: { CLAUDE_BIN: stub },
+    })
+    assert.equal(tlSend.exitCode, 1)
+    assert.equal(tlSend.outcome.code, label)
+  }
+
+  // 5. drainSpool NEVER retries non-retryable side-effect refusals when bound to explicit target
+  writeClaudeNotifyConfig(pluginData, { target: 'alpha', claude_path: stub, cooldown_ms: 0 })
+  for (const [idx, reason] of ['target_mismatch', 'target_unverified', 'message_mismatch', 'multiple_sends_rejected', 'send_pretool_blocked'].entries()) {
     enqueueWake({ pluginDataDir: pluginData, roomId: `nr-${idx}`, seq: idx + 1, trusted: true })
     let scheduled = false
     const drainOut = await drainSpool({
@@ -987,5 +1093,5 @@ try {
     assert.equal(scheduled, false)
     assert.equal(readdirSync(claudeNotifySpoolDir(pluginData)).filter(n => n.endsWith('.json')).length, 0)
   }
-  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 3)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 5)
 })

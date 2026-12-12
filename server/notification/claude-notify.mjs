@@ -74,6 +74,9 @@ const LAST_SEQ_ROOM_CAP = 512
 const DEFAULT_CLI_ENTRY_PATH = fileURLToPath(new URL('../cli/agent-room.mjs', import.meta.url))
 const NON_RETRYABLE_DELIVERY_REASONS = new Set([
   'target_mismatch',
+  'target_unverified',
+  'message_mismatch',
+  'message_unverified',
   'multiple_sends_rejected',
   'send_pretool_blocked',
   'recipient_unverified',
@@ -373,17 +376,32 @@ function extractRecipientFromInput(input) {
   return null
 }
 
+function extractMessageFromInput(input) {
+  if (!input || typeof input !== 'object') return null
+  for (const key of ['message', 'content', 'text']) {
+    if (typeof input[key] === 'string' && input[key].length > 0) {
+      return input[key]
+    }
+  }
+  return null
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex')
+}
+
 function recipientMatchesTarget(recipient, expectedTarget) {
   return recipient.trim().toLowerCase() === expectedTarget.trim().toLowerCase()
 }
 
 /**
- * Enforce recipient binding and single-send semantics in PreToolUse before
- * Claude Code's SendMessage executes any side effect.
+ * Enforce deterministic recipient binding, exact metadata-only body, and
+ * single-send semantics in PreToolUse before SendMessage executes.
  */
 export function evaluateSendMessageGuard({
   toolInput,
   allowedTargets = [],
+  expectedMessageSha256 = null,
   sendMarkerPath = null,
 } = {}) {
   const recipient = extractRecipientFromInput(toolInput)
@@ -393,8 +411,18 @@ export function evaluateSendMessageGuard({
   const candidates = Array.isArray(allowedTargets)
     ? allowedTargets.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
     : []
-  if (candidates.length > 0 && !candidates.some(cand => recipientMatchesTarget(recipient, cand))) {
+  if (candidates.length === 0) {
+    return { allow: false, reason: 'target_unverified' }
+  }
+  if (!candidates.some(cand => recipientMatchesTarget(recipient, cand))) {
     return { allow: false, reason: 'target_mismatch' }
+  }
+  if (typeof expectedMessageSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedMessageSha256)) {
+    return { allow: false, reason: 'message_unverified' }
+  }
+  const actualMessage = extractMessageFromInput(toolInput)
+  if (!actualMessage || sha256Hex(actualMessage) !== expectedMessageSha256.toLowerCase()) {
+    return { allow: false, reason: 'message_mismatch' }
   }
   if (typeof sendMarkerPath === 'string' && sendMarkerPath.length > 0) {
     try {
@@ -414,7 +442,7 @@ export function evaluateSendMessageGuard({
  * Parse `claude -p --output-format stream-json --verbose` NDJSON stdout and
  * verify that exactly one `SendMessage` actually ran and succeeded.
  */
-export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) {
+export function parseStreamJsonDelivery(stdout, { expectedTarget = null, expectedMessage = null } = {}) {
   const text = typeof stdout === 'string' ? stdout : ''
   const sendCalls = new Map()
   const sendResults = []
@@ -440,6 +468,7 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
         sendCalls.set(block.id, {
           id: block.id,
           recipient: extractRecipientFromInput(block.input),
+          message: extractMessageFromInput(block.input),
         })
       } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && sendCalls.has(block.tool_use_id)) {
         const call = sendCalls.get(block.tool_use_id)
@@ -449,6 +478,7 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
         sendResults.push({
           id: block.tool_use_id,
           recipient: call.recipient,
+          message: call.message,
           ok: !refused,
           blockedByGuard,
         })
@@ -490,8 +520,14 @@ export function parseStreamJsonDelivery(stdout, { expectedTarget = null } = {}) 
   const expectedCandidates = Array.isArray(expectedTarget)
     ? expectedTarget.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
     : (typeof expectedTarget === 'string' && expectedTarget.trim().length > 0 ? [expectedTarget.trim()] : [])
-  if (expectedCandidates.length > 0 && !expectedCandidates.some(cand => recipientMatchesTarget(recipient, cand))) {
+  if (expectedCandidates.length === 0) {
+    return { ok: false, reason: 'target_unverified', sendCount: 1, targets: [recipient], costUsd }
+  }
+  if (!expectedCandidates.some(cand => recipientMatchesTarget(recipient, cand))) {
     return { ok: false, reason: 'target_mismatch', sendCount: 1, targets: [recipient], costUsd }
+  }
+  if (typeof expectedMessage === 'string' && expectedMessage.length > 0 && succeeded[0].message !== expectedMessage) {
+    return { ok: false, reason: 'message_mismatch', sendCount: 1, targets: [recipient], costUsd }
   }
 
   return {
@@ -573,16 +609,20 @@ export async function sendViaClaudeCli({
   if (typeof wakeText !== 'string' || wakeText.length === 0) {
     return { ok: false, transport: 'cli', reason: 'empty_wake_text', durationMs: 0 }
   }
-  const cwd = ensureIsolatedClaudeCwd(pluginDataDir)
-  const args = buildClaudeCliArgs({ model, effort, target, wakeText, permissionMode, allowAutonomousWake })
-  const childEnv = buildClaudeChildEnv({ envSnapshot, baseEnv })
   const expectedCandidates = Array.isArray(expectedTarget)
     ? expectedTarget.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
     : (typeof expectedTarget === 'string' && expectedTarget.trim().length > 0
       ? [expectedTarget.trim()]
       : (typeof target === 'string' && target.trim().length > 0 ? [target.trim()] : []))
+  if (expectedCandidates.length === 0) {
+    return { ok: false, transport: 'cli', reason: 'target_unverified', durationMs: 0 }
+  }
+  const cwd = ensureIsolatedClaudeCwd(pluginDataDir)
+  const args = buildClaudeCliArgs({ model, effort, target, wakeText, permissionMode, allowAutonomousWake })
+  const childEnv = buildClaudeChildEnv({ envSnapshot, baseEnv })
   const sendMarkerPath = join(cwd, `.send-guard-${process.pid}-${randomUUID()}.lock`)
   childEnv.AGENT_ROOM_CLAUDE_NOTIFY_ALLOWED_TARGETS = JSON.stringify(expectedCandidates)
+  childEnv.AGENT_ROOM_CLAUDE_NOTIFY_WAKE_SHA256 = sha256Hex(wakeText)
   childEnv.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER = sendMarkerPath
 
   return new Promise(resolvePromise => {
@@ -643,7 +683,10 @@ export async function sendViaClaudeCli({
         })
         return
       }
-      const parsed = parseStreamJsonDelivery(stdout, { expectedTarget: expectedTarget ?? target })
+      const parsed = parseStreamJsonDelivery(stdout, {
+        expectedTarget: expectedCandidates,
+        expectedMessage: wakeText,
+      })
       if (!parsed.ok) {
         finish({
           ok: false,
@@ -1387,7 +1430,7 @@ export async function drainSpool({
             : (socketMatch.matched
               ? [socketMatch.matched.session_name, socketMatch.matched.session_id].filter(Boolean)
               : [])
-          if (effectiveConfig.claude_path || env?.CLAUDE_BIN) {
+          if (expectedCandidates.length > 0 && (effectiveConfig.claude_path || env?.CLAUDE_BIN)) {
             try {
               const cliResult = await sendCliFn({
                 claudePath: env?.CLAUDE_BIN || effectiveConfig.claude_path,
@@ -1395,7 +1438,7 @@ export async function drainSpool({
                 model: effectiveConfig.model || CLAUDE_NOTIFY_DEFAULT_MODEL,
                 effort: effectiveConfig.effort || CLAUDE_NOTIFY_DEFAULT_EFFORT,
                 target: boundTarget,
-                expectedTarget: expectedCandidates.length > 0 ? expectedCandidates : boundTarget,
+                expectedTarget: expectedCandidates,
                 wakeText,
                 permissionMode: effectiveConfig.permission_mode ?? null,
                 allowAutonomousWake: effectiveConfig.allow_autonomous_wake === true,
@@ -1408,7 +1451,7 @@ export async function drainSpool({
               result = { ok: false, transport: 'cli', reason: 'delivery_threw', uds_fallback_reason: udsReason, durationMs: 0 }
             }
           } else if (!result) {
-            result = { ok: false, transport: 'none', reason: socketMatch.reason, durationMs: 0 }
+            result = { ok: false, transport: 'none', reason: socketMatch.reason || 'target_unverified', durationMs: 0 }
           }
         }
 
