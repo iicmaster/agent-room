@@ -586,7 +586,7 @@ function killProcessGroup(child) {
  * Execute one-shot `claude -p --model haiku` in an isolated 0700 cwd and
  * verify SendMessage delivery via stream-json output.
  */
-export async function sendViaClaudeCli({
+export function sendViaClaudeCli({
   claudePath = 'claude',
   pluginDataDir,
   model = CLAUDE_NOTIFY_DEFAULT_MODEL,
@@ -600,9 +600,13 @@ export async function sendViaClaudeCli({
   baseEnv = process.env,
   timeoutMs = CLAUDE_NOTIFY_WORKER_TIMEOUT_MS,
   spawnFn = spawn,
+  shouldAbort = null,
   nowMs = () => Date.now(),
 } = {}) {
   const startedAt = nowMs()
+  if (typeof shouldAbort === 'function' && shouldAbort()) {
+    return { ok: false, transport: 'cli', reason: 'aborted_by_uninstall', durationMs: 0 }
+  }
   if (typeof claudePath !== 'string' || claudePath.length === 0) {
     return { ok: false, transport: 'cli', reason: 'claude_binary_missing', durationMs: 0 }
   }
@@ -632,10 +636,12 @@ export async function sendViaClaudeCli({
     let stdoutBytes = 0
     let child = null
     let timer = null
+    let abortTimer = null
     const finish = result => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
+      if (abortTimer) clearInterval(abortTimer)
       try { unlinkSync(sendMarkerPath) } catch { /* ignore */ }
       resolvePromise({ ...result, durationMs: Math.max(0, nowMs() - startedAt) })
     }
@@ -659,6 +665,17 @@ export async function sendViaClaudeCli({
       finish({ ok: false, transport: 'cli', reason: 'cli_timeout' })
     }, timeoutMs)
     timer.unref?.()
+
+    if (typeof shouldAbort === 'function') {
+      abortTimer = setInterval(() => {
+        if (!settled && shouldAbort()) {
+          timedOut = true
+          killProcessGroup(child)
+          finish({ ok: false, transport: 'cli', reason: 'aborted_by_uninstall' })
+        }
+      }, 40)
+      abortTimer.unref?.()
+    }
 
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', chunk => {
@@ -772,6 +789,17 @@ export function readClaudeNotifyStatus(pluginDataDir) {
 export function writeClaudeNotifyStatus(pluginDataDir, status) {
   ensurePrivateDirectory(pluginDataDir)
   atomicWriteJson(claudeNotifyStatusPath(pluginDataDir), status)
+}
+
+export function claudeNotifyUninstallingPath(pluginDataDir) {
+  return join(pluginDataDir, 'claude-notify.uninstalling')
+}
+
+function isUninstallRequested(pluginDataDir, { hadConfig = false } = {}) {
+  if (!pluginDataDir) return false
+  if (existsSync(claudeNotifyUninstallingPath(pluginDataDir))) return true
+  if (hadConfig && !existsSync(claudeNotifyConfigPath(pluginDataDir))) return true
+  return readClaudeNotifyConfig(pluginDataDir)?.enabled === false
 }
 
 function redactProxyUrlCredentials(raw) {
@@ -905,26 +933,36 @@ export function enqueueWake({
     return { ok: false, reason: 'missing_plugin_data' }
   }
   const config = readClaudeNotifyConfig(pluginDataDir)
-  if (config?.enabled === false) {
-    return { ok: true, skipped: true, reason: 'disabled_by_config' }
+  if (config?.enabled === false || isUninstallRequested(pluginDataDir)) {
+    return { ok: true, skipped: true, reason: config?.enabled === false ? 'disabled_by_config' : 'uninstalling' }
   }
 
   const spoolDir = ensurePrivateDirectory(claudeNotifySpoolDir(pluginDataDir))
   const ts = nowMs()
   let droppedOverflow = 0
   try {
-    const existing = readdirSync(spoolDir).filter(name => name.endsWith('.json')).sort()
-    if (existing.length >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
-      const toDrop = existing.slice(0, existing.length - CLAUDE_NOTIFY_SPOOL_MAX_FILES + 1)
+    const allFiles = readdirSync(spoolDir)
+    const dropFiles = allFiles.filter(name => name.endsWith('.drop')).sort()
+    if (dropFiles.length >= 2) {
+      compactOverflowDrops(spoolDir, ts)
+    }
+    const jsonFiles = allFiles.filter(name => name.endsWith('.json')).sort()
+    const activeDropCount = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length
+    if (jsonFiles.length + activeDropCount >= CLAUDE_NOTIFY_SPOOL_MAX_FILES) {
+      // Reserve 1 compacted `.drop` slot + 1 slot for the incoming `.json` entry so
+      // total `.json` + `.drop` files in spoolDir stays <= CLAUDE_NOTIFY_SPOOL_MAX_FILES.
+      const keepJson = Math.max(0, CLAUDE_NOTIFY_SPOOL_MAX_FILES - 2)
+      const toDrop = jsonFiles.slice(0, Math.max(1, jsonFiles.length - keepJson))
       for (const name of toDrop) {
         const srcPath = join(spoolDir, name)
         const dropPath = join(spoolDir, name.replace(/\.json$/, '.drop'))
         try {
-          // Atomically transition overflow entries `.json` -> `.drop` in a single rename
-          // so process interruption never leaves unlinked wakes uncounted.
           renameSync(srcPath, dropPath)
           droppedOverflow += 1
         } catch { /* ignore */ }
+      }
+      if (droppedOverflow > 0) {
+        compactOverflowDrops(spoolDir, ts)
       }
     }
   } catch { /* ignore */ }
@@ -1131,15 +1169,16 @@ function readSpoolEntries(spoolDir) {
 
 function readOverflowDrops(spoolDir) {
   if (!existsSync(spoolDir)) return { count: 0, files: [] }
-  let files = []
+  let names = []
   try {
-    files = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).sort()
+    names = readdirSync(spoolDir).filter(name => name.endsWith('.drop')).sort()
   } catch {
     return { count: 0, files: [] }
   }
-  let count = 0
+  const records = []
+  const subsumed = new Set()
   const filePaths = []
-  for (const name of files) {
+  for (const name of names) {
     const filePath = join(spoolDir, name)
     try {
       const info = lstatSync(filePath)
@@ -1149,14 +1188,43 @@ function readOverflowDrops(spoolDir) {
       }
       const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
       const n = Number(parsed?.dropped)
-      count += Number.isSafeInteger(n) && n > 0 ? n : 1
+      const count = Number.isSafeInteger(n) && n > 0 ? n : 1
+      if (Array.isArray(parsed?.subsumed)) {
+        for (const oldName of parsed.subsumed) {
+          if (typeof oldName === 'string') subsumed.add(oldName)
+        }
+      }
+      records.push({ name, count })
       filePaths.push(filePath)
     } catch {
-      count += 1
+      records.push({ name, count: 1 })
       filePaths.push(filePath)
     }
   }
+  let count = 0
+  for (const rec of records) {
+    if (!subsumed.has(rec.name)) count += rec.count
+  }
   return { count, files: filePaths }
+}
+
+function compactOverflowDrops(spoolDir, ts) {
+  const current = readOverflowDrops(spoolDir)
+  if (current.files.length < 2) return
+  const aggName = `agg-${String(ts).padStart(15, '0')}-${process.pid}-${randomUUID()}.drop`
+  const aggTmp = join(spoolDir, `${aggName}.tmp`)
+  const aggPath = join(spoolDir, aggName)
+  const fd = openSync(aggTmp, EXCLUSIVE_FLAGS, 0o600)
+  try {
+    writeSync(fd, `${JSON.stringify({
+      dropped: current.count,
+      subsumed: current.files.map(filePath => basename(filePath)),
+    })}\n`, 0, 'utf8')
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(aggTmp, aggPath)
+  unlinkFilePaths(current.files)
 }
 
 function unlinkFilePaths(filePaths) {
@@ -1274,14 +1342,16 @@ export async function drainSpool({
   }
 
   const config = readClaudeNotifyConfig(pluginDataDir)
-  if (config?.enabled === false) {
-    return { ok: true, skipped: true, reason: 'disabled_by_config' }
+  const hadConfig = config !== null
+  if (config?.enabled === false || isUninstallRequested(pluginDataDir, { hadConfig })) {
+    return { ok: config?.enabled === false, skipped: true, reason: config?.enabled === false ? 'disabled_by_config' : 'uninstalled' }
   }
 
   const spoolDir = claudeNotifySpoolDir(pluginDataDir)
   let deliveredCount = 0
   let lastOutcome = { ok: true, skipped: true, reason: 'empty_spool' }
   let deferredDelayMs = null
+  let uninstalledAbort = false
 
   const hasPendingSpoolFiles = () => {
     try {
@@ -1313,6 +1383,10 @@ export async function drainSpool({
         : CLAUDE_NOTIFY_HOURLY_CAP
 
       for (let pass = 0; pass < 4; pass += 1) {
+        if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+          uninstalledAbort = true
+          break
+        }
         touchDrainLock(lock.lockPath, nowMs)
         const entries = readSpoolEntries(spoolDir)
         const status = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
@@ -1400,6 +1474,11 @@ export async function drainSpool({
         const preferredScope = coalesced.length === 1 && coalesced[0].scope ? coalesced[0].scope : null
         let result = null
 
+        if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+          uninstalledAbort = true
+          break
+        }
+
         // 1. Direct UDS fast-path
         let liveSessions = []
         try {
@@ -1423,6 +1502,10 @@ export async function drainSpool({
 
         // 2. Fallback to one-shot `claude -p --model haiku`
         if (!result || !result.ok) {
+          if (isUninstallRequested(pluginDataDir, { hadConfig })) {
+            uninstalledAbort = true
+            break
+          }
           const udsReason = result ? result.reason : socketMatch.reason
           const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
           const expectedCandidates = target
@@ -1444,6 +1527,7 @@ export async function drainSpool({
                 allowAutonomousWake: effectiveConfig.allow_autonomous_wake === true,
                 envSnapshot: effectiveConfig.env_snapshot ?? {},
                 baseEnv: env,
+                shouldAbort: () => isUninstallRequested(pluginDataDir, { hadConfig }),
                 nowMs,
               })
               result = { ...cliResult, uds_fallback_reason: udsReason }
@@ -1453,6 +1537,11 @@ export async function drainSpool({
           } else if (!result) {
             result = { ok: false, transport: 'none', reason: socketMatch.reason || 'target_unverified', durationMs: 0 }
           }
+        }
+
+        if (isUninstallRequested(pluginDataDir, { hadConfig }) || result?.reason === 'aborted_by_uninstall') {
+          uninstalledAbort = true
+          break
         }
 
         const finishedAt = nowMs()
@@ -1572,6 +1661,9 @@ export async function drainSpool({
       releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)
     }
 
+    if (uninstalledAbort) {
+      return { ok: false, skipped: true, reason: 'uninstalled', delivered_batches: deliveredCount }
+    }
     if (deferredDelayMs !== null) {
       if (typeof scheduleDelayedDrainFn === 'function') {
         scheduleDelayedDrainFn(deferredDelayMs)

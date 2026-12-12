@@ -38,6 +38,7 @@ import {
   captureNonSecretEnvSnapshot,
   claudeNotifySpoolDir,
   claudeNotifyStatusPath,
+  claudeNotifyUninstallingPath,
   drainSpool,
   enqueueWake,
   evaluateSendMessageGuard,
@@ -850,9 +851,10 @@ test('drainSpool partitions exhausted retries from fresh rooms and persists over
   // Clean up remaining fresh file and reset status before overflow test
   unlinkSync(join(spoolDir, remainingFiles[0]))
 
-  // 2. Spool overflow: exceeding CLAUDE_NOTIFY_SPOOL_MAX_FILES records overflow in dropped_count
+  // 2. Sustained spool overflow: exceeding CLAUDE_NOTIFY_SPOOL_MAX_FILES compacts .drop markers
+  //    so total .json + .drop files NEVER exceed CLAUDE_NOTIFY_SPOOL_MAX_FILES while keeping exact counts
   let clock = 10_000
-  const totalEnqueues = CLAUDE_NOTIFY_SPOOL_MAX_FILES + 3
+  const totalEnqueues = CLAUDE_NOTIFY_SPOOL_MAX_FILES + 40
   for (let i = 1; i <= totalEnqueues; i += 1) {
     const res = enqueueWake({
       pluginDataDir: pluginData,
@@ -863,12 +865,16 @@ test('drainSpool partitions exhausted retries from fresh rooms and persists over
       nowMs: () => ++clock,
     })
     assert.equal(res.ok, true)
-    assert.equal(res.overflow_dropped, i > CLAUDE_NOTIFY_SPOOL_MAX_FILES ? 1 : 0)
+    assert.equal(res.overflow_dropped >= (i > CLAUDE_NOTIFY_SPOOL_MAX_FILES ? 1 : 0), true)
   }
 
-  // Visible immediately via readClaudeNotifyStatus (1 exhausted drop + 3 overflow drops = 4)
-  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 4)
-  assert.equal(readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length, 3)
+  const spoolNames = readdirSync(spoolDir)
+  const jsonSpool = spoolNames.filter(name => name.endsWith('.json'))
+  const dropSpool = spoolNames.filter(name => name.endsWith('.drop'))
+  assert.equal(spoolNames.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true, 'total spool files (.json + .drop) must stay capped')
+  assert.equal(dropSpool.length, 1, 'overflow markers must compact into one bounded .drop file')
+  const expectedDropped = 1 + (totalEnqueues - jsonSpool.length)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, expectedDropped)
 
   // Drain folds .drop markers into status cleanly and removes consumed .drop files
   const drainRes = await drainSpool({
@@ -886,7 +892,7 @@ test('drainSpool partitions exhausted retries from fresh rooms and persists over
   })
   assert.equal(drainRes.ok, true)
   assert.equal(readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length, 0)
-  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 4)
+  assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, expectedDropped)
 })
 
 test('PreToolUse claude-notify guard blocks wrong recipient & multi-send before side effect, and drainSpool never retries side-effect refusals', async t => {
@@ -1094,4 +1100,68 @@ try {
     assert.equal(readdirSync(claudeNotifySpoolDir(pluginData)).filter(n => n.endsWith('.json')).length, 0)
   }
   assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, 5)
+})
+
+test('uninstall serializes on live drain lock, aborts in-flight worker, and prevents status/spool recreation', async t => {
+  const dir = makeTempDir(t, 'cn-uninstall-race-')
+  const pluginData = join(dir, 'pdata')
+  mkdirSync(pluginData, { mode: 0o700 })
+
+  // 1. Live lock held without releasing within waitMs -> uninstall refuses & preserves lock for owner
+  await runCli(['claude-notify', 'install', '--target', 'alpha', '--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    env: process.env,
+  })
+  const heldLock = acquireDrainLock(pluginData, { nowMs: () => Date.now(), alive: () => true })
+  assert.equal(heldLock.acquired, true)
+  const { runClaudeNotifyUninstall } = await import('../server/cli/claude-notify-commands.mjs')
+  const busyOutcome = await runClaudeNotifyUninstall(['--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    waitMs: 120,
+    pollMs: 20,
+    alive: () => true,
+  })
+  assert.equal(busyOutcome.status, 'refusal')
+  assert.equal(busyOutcome.code, 'drain_in_progress')
+  assert.equal(existsSync(heldLock.lockPath), true, 'uninstall refusal must preserve live drain lock')
+  assert.equal(existsSync(join(pluginData, NOTIFY_CONFIG_FILENAME)), false, 'owned hook disabled upfront')
+  assert.equal(existsSync(claudeNotifyUninstallingPath(pluginData)), false, 'uninstalling marker cleaned on refusal')
+  assert.equal(releaseDrainLock(heldLock.lockPath, heldLock.nonce, heldLock.dev, heldLock.ino), true)
+
+  // 2. Concurrent uninstall during active drainSpool + slow child aborts worker and leaves zero artifacts
+  const slowStub = makeFakeClaudeStub(dir, 'setTimeout(() => {}, 10_000)')
+  await runCli(['claude-notify', 'install', '--target', 'alpha', '--claude-path', slowStub, '--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    env: process.env,
+  })
+  enqueueWake({ pluginDataDir: pluginData, roomId: 'r-race', seq: 1, trusted: true })
+
+  const drainPromise = drainSpool({
+    pluginDataDir: pluginData,
+    env: process.env,
+    listLiveSessions: () => [],
+  })
+  // Wait briefly until drainSpool holds the lock & enters slowStub
+  await waitFor(() => existsSync(join(pluginData, 'claude-notify.lock')), 'drain lock acquired')
+  await sleep(60)
+
+  const uninstallOutcome = await runClaudeNotifyUninstall(['--plugin-data', pluginData], {
+    pluginDataDir: pluginData,
+    waitMs: 2500,
+    pollMs: 20,
+  })
+  const drainOutcome = await drainPromise
+  assert.equal(uninstallOutcome.status, 'ok')
+  assert.equal(drainOutcome.ok, false)
+  assert.equal(drainOutcome.reason, 'uninstalled')
+  assert.equal(existsSync(join(pluginData, NOTIFY_CONFIG_FILENAME)), false)
+  assert.equal(existsSync(claudeNotifyStatusPath(pluginData)), false)
+  assert.equal(existsSync(claudeNotifySpoolDir(pluginData)), false)
+  assert.equal(existsSync(join(pluginData, 'claude-notify-cwd')), false)
+  assert.equal(existsSync(join(pluginData, 'claude-notify.lock')), false)
+  assert.equal(existsSync(claudeNotifyUninstallingPath(pluginData)), false)
 })
