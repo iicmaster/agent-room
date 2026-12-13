@@ -1550,3 +1550,68 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
     assert.equal(weirdSendCli, 0, `${label}: claude-notify send must NOT fall back to claude -p`)
   }
 })
+
+test('doctor and readClaudeNotifyStatus are side-effect free and leave malformed .drop artifacts untouched until mutating spool ops', async t => {
+  const dir = makeTempDir(t, 'cn-ro-doctor-')
+  const pd = join(dir, 'pdata')
+  const spoolDir = claudeNotifySpoolDir(pd)
+  mkdirSync(spoolDir, { recursive: true, mode: 0o700 })
+
+  writeClaudeNotifyConfig(pd, {
+    target: 'alpha',
+    enabled: true,
+    claude_notify: { enabled: true, target: 'alpha' },
+  })
+  writeFileSync(claudeNotifyStatusPath(pd), JSON.stringify({
+    version: 1,
+    dropped_count: 1,
+    last_result: { ok: true, transport: 'uds' },
+  }) + '\n', { mode: 0o600 })
+
+  const outsideTarget = join(dir, 'target.txt')
+  writeFileSync(outsideTarget, 'outside\n', { mode: 0o600 })
+  const symDrop = join(spoolDir, '000000000000001-1-sym.drop')
+  symlinkSync(outsideTarget, symDrop)
+  const bigDrop = join(spoolDir, '000000000000002-1-big.drop')
+  writeFileSync(bigDrop, Buffer.alloc(17_000, 'x'), { mode: 0o600 })
+  const validDrop = join(spoolDir, '000000000000003-1-ok.drop')
+  writeFileSync(validDrop, JSON.stringify({ dropped: 4 }) + '\n', { mode: 0o600 })
+
+  // 1. Read-only status inspection computes dropped_count without unlinking malformed .drop entries
+  const st = readClaudeNotifyStatus(pd)
+  assert.equal(st.dropped_count, 5)
+  assert.equal(lstatSync(symDrop).isSymbolicLink(), true)
+  assert.equal(lstatSync(bigDrop).isFile(), true)
+  assert.equal(existsSync(validDrop), true)
+
+  // 2. agent-room doctor (collectDoctorReport -> probeTier3) ALSO leaves malformed .drop entries untouched
+  const doc = await collectDoctorReport({
+    sharedDataDir: dir,
+    pluginDataDir: pd,
+    env: {},
+    fetchStatus: async () => ({ reachable: false, reason: 'test' }),
+    nofileProbe: async () => ({ status: 'ok', limit: 8192, message: 'ok' }),
+    hooksProbe: () => ({ present: true, provenance: 'hooks.json', freshness: 'live-probe' }),
+    scope: 'scope-doc-ro',
+  })
+  assert.equal(doc.report.notify.tiers['3'].claude_notify.configured, true)
+  assert.equal(doc.report.notify.tiers['3'].claude_notify.target, 'alpha')
+  assert.deepEqual(doc.report.notify.tiers['3'].claude_notify.last_result, { ok: true, transport: 'uds' })
+  assert.equal(lstatSync(symDrop).isSymbolicLink(), true)
+  assert.equal(lstatSync(bigDrop).isFile(), true)
+  assert.equal(existsSync(validDrop), true)
+
+  // 3. Mutating spool operation (enqueueWake -> cleanupSpoolArtifacts) prunes malformed .drop entries
+  const enq = enqueueWake({
+    pluginDataDir: pd,
+    roomId: 'r-prune',
+    seq: 1,
+    fromAddress: 'peer',
+    trusted: true,
+    nowMs: () => 60_000,
+  })
+  assert.equal(enq.ok, true)
+  assert.throws(() => lstatSync(symDrop), /ENOENT/)
+  assert.throws(() => lstatSync(bigDrop), /ENOENT/)
+  assert.equal(existsSync(validDrop), true)
+})

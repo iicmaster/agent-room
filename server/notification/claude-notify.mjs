@@ -1288,7 +1288,9 @@ function readSpoolEntries(spoolDir) {
     try {
       const info = lstatSync(filePath)
       if (info.isSymbolicLink() || !info.isFile() || info.size > SPOOL_FILE_MAX_BYTES) {
-        try { unlinkSync(filePath) } catch { /* ignore */ }
+        if (prune) {
+          try { unlinkSync(filePath) } catch { /* ignore */ }
+        }
         continue
       }
       const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
@@ -1304,7 +1306,7 @@ function readSpoolEntries(spoolDir) {
   return entries
 }
 
-function readOverflowDrops(spoolDir, { absorbedSet = new Set() } = {}) {
+function readOverflowDrops(spoolDir, { absorbedSet = new Set(), prune = false } = {}) {
   if (!existsSync(spoolDir)) return { count: 0, files: [], tokens: [], staleFiles: [] }
   let names = []
   try {
@@ -1320,7 +1322,9 @@ function readOverflowDrops(spoolDir, { absorbedSet = new Set() } = {}) {
     try {
       const info = lstatSync(filePath)
       if (info.isSymbolicLink() || !info.isFile() || info.size > SPOOL_FILE_MAX_BYTES) {
-        try { unlinkSync(filePath) } catch { /* ignore */ }
+        if (prune) {
+          try { unlinkSync(filePath) } catch { /* ignore */ }
+        }
         continue
       }
       const token = `${name}#${info.dev}:${info.ino}`
@@ -1378,7 +1382,7 @@ function cleanupSpoolArtifacts(spoolDir, pluginDataDir) {
     }
   }
   const absorbedSet = new Set(Array.isArray(rawStatus?.last_absorbed_drops) ? rawStatus.last_absorbed_drops : [])
-  const { staleFiles } = readOverflowDrops(spoolDir, { absorbedSet })
+  const { staleFiles } = readOverflowDrops(spoolDir, { absorbedSet, prune: true })
   if (staleFiles.length > 0) {
     unlinkFilePaths(staleFiles)
   }
@@ -1386,7 +1390,7 @@ function cleanupSpoolArtifacts(spoolDir, pluginDataDir) {
 
 function compactOverflowDrops(spoolDir, ts, pluginDataDir) {
   cleanupSpoolArtifacts(spoolDir, pluginDataDir)
-  const current = readOverflowDrops(spoolDir)
+  const current = readOverflowDrops(spoolDir, { prune: true })
   if (current.files.length < 2) return
   // Overwrite primaryDropPath in place atomically (+0 files) and mark sibling `.drop`
   // files as subsumed so total `.json` + `.drop` files never exceeds CLAUDE_NOTIFY_SPOOL_MAX_FILES
@@ -1582,7 +1586,7 @@ export async function drainSpool({
           }
           const statusNow = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
           const absorbedSet = new Set(Array.isArray(statusNow.last_absorbed_drops) ? statusNow.last_absorbed_drops : [])
-          const overflowNow = readOverflowDrops(spoolDir, { absorbedSet })
+          const overflowNow = readOverflowDrops(spoolDir, { absorbedSet, prune: true })
           const baseDroppedNow = Number.isSafeInteger(statusNow.dropped_count) ? statusNow.dropped_count : 0
           const finalDroppedCount = baseDroppedNow + overflowNow.count + extraDrops
           const nextAbsorbedDrops = [...new Set([...absorbedSet, ...overflowNow.tokens])].slice(-32)
