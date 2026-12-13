@@ -216,6 +216,8 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
 
   // Unrecognized or mixed multi-frame replies MUST all return indeterminate=true
   for (const [label, body] of [
+    ['whitespace-only', '  \r\n'],
+    ['newline-only', '\n'],
     ['unknown-json', JSON.stringify({ notice: 'unknown' }) + '\n'],
     ['prose-error', 'queued without error\n'],
     ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n'],
@@ -1504,6 +1506,8 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
 
   // 3. Clean-close unrecognized & mixed multi-frame UDS replies ALSO trigger indeterminate non-fallback in drainSpool & send
   for (const [label, replyBody] of [
+    ['whitespace-only', '  \r\n'],
+    ['newline-only', '\n'],
     ['unrecognized', JSON.stringify({ notice: 'ambiguous_banner' }) + '\n'],
     ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n'],
     ['mixed-rej-other', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ notice: 'extra' }) + '\n'],

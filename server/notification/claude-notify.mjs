@@ -282,9 +282,13 @@ export async function sendViaClaudeSocket({
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
         return
       }
+      if (replyBuf.length === 0) {
+        finish({ ok: true, transport: 'uds', acked: false })
+        return
+      }
       const trimmed = replyBuf.trim()
       if (trimmed.length === 0) {
-        finish({ ok: true, transport: 'uds', acked: false })
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
         return
       }
       // Classify the COMPLETE reply before deciding: only a pure unambiguous
