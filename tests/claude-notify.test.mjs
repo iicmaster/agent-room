@@ -63,7 +63,7 @@ const sleep = ms => new Promise(resolvePromise => { setTimeout(resolvePromise, m
 
 function makeTempDir(t, prefix = 'claude-notify-') {
   const dir = mkdtempSync(join(tmpdir(), prefix))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }))
   return dir
 }
 
@@ -199,19 +199,38 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
   assert.equal(timeoutRes.indeterminate, true)
   assert.equal(timeoutRes.reason, 'uds_indeterminate_timeout')
 
-  // Unknown non-empty reply before clean close MUST fail closed (uds_unexpected_reply)
-  const strangeSock = join(dir, 'strange.sock')
-  const strangeServer = createServer(conn => {
+  // Structured rejection MUST fail with uds_peer_rejected (non-indeterminate, safe to fallback)
+  const rejSock = join(dir, 'rej.sock')
+  const rejServer = createServer(conn => {
     conn.resume()
     conn.on('end', () => {
       conn.end(JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n')
     })
   })
-  await new Promise(resolveListen => strangeServer.listen(strangeSock, resolveListen))
-  t.after(() => new Promise(resolveClose => strangeServer.close(resolveClose)))
-  const strangeRes = await sendViaClaudeSocket({ socketPath: strangeSock, token: 'tok-123', wakeText: 'hi' })
-  assert.equal(strangeRes.ok, false)
-  assert.equal(strangeRes.reason, 'uds_unexpected_reply')
+  await new Promise(resolveListen => rejServer.listen(rejSock, resolveListen))
+  t.after(() => new Promise(resolveClose => rejServer.close(resolveClose)))
+  const rejRes = await sendViaClaudeSocket({ socketPath: rejSock, token: 'tok-123', wakeText: 'hi' })
+  assert.equal(rejRes.ok, false)
+  assert.equal(rejRes.reason, 'uds_peer_rejected')
+  assert.notEqual(rejRes.indeterminate, true)
+
+  // Unrecognized non-empty reply (unknown JSON or prose containing "error") MUST return indeterminate=true
+  for (const [label, body] of [
+    ['unknown-json', JSON.stringify({ notice: 'unknown' }) + '\n'],
+    ['prose-error', 'queued without error\n'],
+  ]) {
+    const strangeSock = join(dir, `${label}.sock`)
+    const strangeServer = createServer(conn => {
+      conn.resume()
+      conn.on('end', () => { conn.end(body) })
+    })
+    await new Promise(resolveListen => strangeServer.listen(strangeSock, resolveListen))
+    t.after(() => new Promise(resolveClose => strangeServer.close(resolveClose)))
+    const strangeRes = await sendViaClaudeSocket({ socketPath: strangeSock, token: 'tok-123', wakeText: 'hi' })
+    assert.equal(strangeRes.ok, false)
+    assert.equal(strangeRes.indeterminate, true, `${label} must be indeterminate`)
+    assert.equal(strangeRes.reason, 'uds_unexpected_reply')
+  }
 
   // Explicit { ok: true } ack succeeds with acked: true
   const ackSock = join(dir, 'ack.sock')
@@ -1480,4 +1499,44 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
   assert.equal(indSend.status, 'refusal')
   assert.equal(indSend.code, 'uds_indeterminate_timeout')
   assert.equal(sendCliCalls, 0, 'claude-notify send must NOT fall back to claude -p after indeterminate UDS write')
+
+  // 3. Clean-close unrecognized non-empty UDS reply ALSO triggers indeterminate non-fallback in drainSpool & send
+  const weirdSock = join(indDir, 'weird.sock')
+  const weirdSrv = createServer(conn => {
+    conn.resume()
+    conn.on('end', () => {
+      conn.end(JSON.stringify({ notice: 'ambiguous_banner' }) + '\n')
+    })
+  })
+  await new Promise(r => weirdSrv.listen(weirdSock, r))
+  t.after(() => new Promise(r => weirdSrv.close(r)))
+  const weirdMatch = [{ session_name: 'alpha', session_id: 'sid-alpha', socket_path: weirdSock, token: 'tok-x' }]
+
+  enqueueWake({ pluginDataDir: indPd, roomId: 'r-weird', seq: 1, trusted: true })
+  let weirdDrainCli = 0
+  let weirdRetryScheduled = false
+  const weirdDrain = await drainSpool({
+    pluginDataDir: indPd,
+    listLiveSessions: () => weirdMatch,
+    sendSocketFn: opts => sendViaClaudeSocket({ ...opts }),
+    sendCliFn: async () => { weirdDrainCli += 1; return { ok: true } },
+    scheduleDelayedDrainFn: () => { weirdRetryScheduled = true },
+  })
+  assert.equal(weirdDrain.ok, false)
+  assert.equal(weirdDrain.indeterminate, true)
+  assert.equal(weirdDrain.reason, 'uds_unexpected_reply')
+  assert.equal(weirdDrainCli, 0, 'drainSpool must NOT fall back to claude -p on unrecognized UDS reply')
+  assert.equal(weirdRetryScheduled, false, 'drainSpool must NOT retry unrecognized UDS reply')
+
+  let weirdSendCli = 0
+  const weirdSend = await runClaudeNotifySend(['--target', 'alpha', '--plugin-data', indPd], {
+    pluginDataDir: indPd,
+    env: { CLAUDE_BIN: '/fake/claude' },
+    listLiveSessions: () => weirdMatch,
+    sendSocketFn: opts => sendViaClaudeSocket({ ...opts }),
+    sendCliFn: async () => { weirdSendCli += 1; return { ok: true } },
+  })
+  assert.equal(weirdSend.status, 'refusal')
+  assert.equal(weirdSend.code, 'uds_unexpected_reply')
+  assert.equal(weirdSendCli, 0, 'claude-notify send must NOT fall back to claude -p on unrecognized UDS reply')
 })
