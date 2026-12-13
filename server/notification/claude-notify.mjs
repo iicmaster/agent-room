@@ -149,10 +149,11 @@ function isStructuredSocketRejection(doc) {
   return doc.ok === false && typeof doc.code === 'string' && doc.code.length > 0
 }
 
-const STRICT_SOCKET_ACK_LINE = /^\{[ \t\r\n]*"ok"[ \t\r\n]*:[ \t\r\n]*true[ \t\r\n]*\}$/
+const JSON_WS_ONLY = /^[ \t\r\n]*$/
+const STRICT_SOCKET_ACK_LINE = /^[ \t\r\n]*\{[ \t\r\n]*"ok"[ \t\r\n]*:[ \t\r\n]*true[ \t\r\n]*\}[ \t\r\n]*$/
 
 function isStructuredSocketAck(doc, rawLine) {
-  if (typeof rawLine !== 'string' || !STRICT_SOCKET_ACK_LINE.test(rawLine.trim())) return false
+  if (typeof rawLine !== 'string' || !STRICT_SOCKET_ACK_LINE.test(rawLine)) return false
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
   if (doc.ok !== true) return false
   const keys = Object.keys(doc)
@@ -292,14 +293,13 @@ export async function sendViaClaudeSocket({
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_no_ack' })
         return
       }
-      const trimmed = replyBuf.trim()
-      if (trimmed.length === 0) {
+      if (JSON_WS_ONLY.test(replyBuf)) {
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
         return
       }
-      // Classify the COMPLETE reply before deciding: only a pure unambiguous
-      // rejection may fall back; mixed/contradictory/unknown replies stay indeterminate.
-      const replyLines = trimmed.split('\n').map(l => l.trim()).filter(Boolean)
+      // Classify the COMPLETE reply before deciding: preserve raw frames (RFC 8259
+      // whitespace only); only pure ACK confirms delivery and only pure rejection falls back.
+      const replyLines = replyBuf.split('\n').filter(raw => !JSON_WS_ONLY.test(raw))
       let hasRej = false
       let hasAck = false
       let hasOther = false
