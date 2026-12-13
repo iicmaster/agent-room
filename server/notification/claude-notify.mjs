@@ -150,7 +150,10 @@ function isStructuredSocketRejection(doc) {
 }
 
 function isStructuredSocketAck(doc) {
-  return Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && (doc.ok === true || doc.accepted === true))
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
+  if (doc.ok !== true) return false
+  const keys = Object.keys(doc)
+  return keys.length === 1 && keys[0] === 'ok'
 }
 
 /**

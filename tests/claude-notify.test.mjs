@@ -219,6 +219,8 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
   for (const [label, body] of [
     ['whitespace-only', '  \r\n'],
     ['newline-only', '\n'],
+    ['accepted-only', JSON.stringify({ accepted: true }) + '\n'],
+    ['contradictory-ok-accepted-false', JSON.stringify({ ok: true, accepted: false }) + '\n'],
     ['unknown-json', JSON.stringify({ notice: 'unknown' }) + '\n'],
     ['prose-error', 'queued without error\n'],
     ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n'],
@@ -1513,6 +1515,8 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
     ['byte-empty-no-ack', '', 'uds_no_ack'],
     ['whitespace-only', '  \r\n', 'uds_unexpected_reply'],
     ['newline-only', '\n', 'uds_unexpected_reply'],
+    ['accepted-only', JSON.stringify({ accepted: true }) + '\n', 'uds_unexpected_reply'],
+    ['contradictory-ok-accepted-false', JSON.stringify({ ok: true, accepted: false }) + '\n', 'uds_unexpected_reply'],
     ['unrecognized', JSON.stringify({ notice: 'ambiguous_banner' }) + '\n', 'uds_unexpected_reply'],
     ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n', 'uds_unexpected_reply'],
     ['mixed-rej-other', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ notice: 'extra' }) + '\n', 'uds_unexpected_reply'],
@@ -1541,6 +1545,9 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
     assert.equal(weirdDrain.reason, expectedReason)
     assert.equal(weirdDrainCli, 0, `${label}: drainSpool must NOT fall back to claude -p`)
     assert.equal(weirdRetryScheduled, false, `${label}: drainSpool must NOT retry`)
+    const weirdStatus = readClaudeNotifyStatus(indPd)
+    assert.equal(weirdStatus.last_result.ok, false, `${label}: status must record ok:false`)
+    assert.equal(weirdStatus.last_seq_by_room[`r-weird-${label}`], undefined, `${label}: must NOT advance last_seq_by_room`)
 
     let weirdSendCli = 0
     const weirdSend = await runClaudeNotifySend(['--prefer-uds', '--target', 'alpha', '--plugin-data', indPd], {
