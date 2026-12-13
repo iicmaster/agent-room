@@ -149,11 +149,36 @@ function isStructuredSocketRejection(doc) {
   return doc.ok === false && typeof doc.code === 'string' && doc.code.length > 0
 }
 
-const JSON_WS_ONLY = /^[ \t\r\n]*$/
-const STRICT_SOCKET_ACK_LINE = /^[ \t\r\n]*\{[ \t\r\n]*"ok"[ \t\r\n]*:[ \t\r\n]*true[ \t\r\n]*\}[ \t\r\n]*$/
+function isJsonWhitespaceOnly(str) {
+  if (typeof str !== 'string') return false
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str.charCodeAt(i)
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0d && ch !== 0x0a) return false
+  }
+  return true
+}
+
+function isStrictSocketAckLine(rawLine) {
+  if (typeof rawLine !== 'string') return false
+  const start = rawLine.indexOf('{')
+  const end = rawLine.lastIndexOf('}')
+  if (start < 0 || end <= start) return false
+  if (!isJsonWhitespaceOnly(rawLine.slice(0, start))) return false
+  if (!isJsonWhitespaceOnly(rawLine.slice(end + 1))) return false
+  const body = rawLine.slice(start + 1, end)
+  const colon = body.indexOf(':')
+  if (colon < 0) return false
+  const keyPart = body.slice(0, colon)
+  const valPart = body.slice(colon + 1)
+  const keyIdx = keyPart.indexOf('"ok"')
+  if (keyIdx < 0 || !isJsonWhitespaceOnly(keyPart.slice(0, keyIdx)) || !isJsonWhitespaceOnly(keyPart.slice(keyIdx + 4))) return false
+  const valIdx = valPart.indexOf('true')
+  if (valIdx < 0 || !isJsonWhitespaceOnly(valPart.slice(0, valIdx)) || !isJsonWhitespaceOnly(valPart.slice(valIdx + 4))) return false
+  return true
+}
 
 function isStructuredSocketAck(doc, rawLine) {
-  if (typeof rawLine !== 'string' || !STRICT_SOCKET_ACK_LINE.test(rawLine)) return false
+  if (!isStrictSocketAckLine(rawLine)) return false
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
   if (doc.ok !== true) return false
   const keys = Object.keys(doc)
@@ -293,13 +318,13 @@ export async function sendViaClaudeSocket({
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_no_ack' })
         return
       }
-      if (JSON_WS_ONLY.test(replyBuf)) {
+      if (isJsonWhitespaceOnly(replyBuf)) {
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
         return
       }
       // Classify the COMPLETE reply before deciding: preserve raw frames (RFC 8259
       // whitespace only); only pure ACK confirms delivery and only pure rejection falls back.
-      const replyLines = replyBuf.split('\n').filter(raw => !JSON_WS_ONLY.test(raw))
+      const replyLines = replyBuf.split('\n').filter(raw => !isJsonWhitespaceOnly(raw))
       let hasRej = false
       let hasAck = false
       let hasOther = false
