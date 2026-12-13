@@ -1754,4 +1754,49 @@ process.exit(1)
   const stExit = readClaudeNotifyStatus(pd)
   assert.equal(stExit.last_result.ok, false)
   assert.equal(stExit.last_seq_by_room['r-cli-exit'], undefined)
+
+  // 3. Send-then-truncated-stdout: emits >256 KiB after SendMessage attempt and exits 0
+  const truncDir = join(dir, 'trunc')
+  mkdirSync(truncDir, { mode: 0o700 })
+  const truncCallsFile = join(dir, 'trunc-calls.txt')
+  const truncStub = makeFakeClaudeStub(truncDir, `
+import { appendFileSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(truncCallsFile)}, 'call\\n')
+if (process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER) {
+  writeFileSync(process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER, '')
+}
+process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's3', name: 'SendMessage', input: { to: 'alpha', message: process.argv.at(-1) } }] } }) + '\\n')
+process.stdout.write('x'.repeat(270_000) + '\\n')
+`)
+  const truncDirect = await sendViaClaudeCli({
+    claudePath: truncStub,
+    pluginDataDir: pd,
+    target: 'alpha',
+    wakeText: 'wake-trunc',
+    baseEnv: { PATH: process.env.PATH },
+  })
+  assert.equal(truncDirect.ok, false)
+  assert.equal(truncDirect.indeterminate, true)
+  assert.equal(truncDirect.reason, 'cli_output_truncated')
+
+  writeFileSync(truncCallsFile, '', { mode: 0o600 })
+  writeClaudeNotifyConfig(pd, { target: 'alpha', claude_path: truncStub, cooldown_ms: 0 })
+  enqueueWake({ pluginDataDir: pd, roomId: 'r-cli-truncated', seq: 3, trusted: true, nowMs: () => 30_000 })
+  let truncRetryScheduled = false
+  const truncDrain = await drainSpool({
+    pluginDataDir: pd,
+    env: { PATH: process.env.PATH, CLAUDE_BIN: truncStub },
+    scheduleDelayedDrainFn: () => { truncRetryScheduled = true },
+    nowMs: () => 31_000,
+  })
+  assert.equal(truncDrain.ok, false)
+  assert.equal(truncDrain.indeterminate, true)
+  assert.equal(truncDrain.reason, 'cli_output_truncated')
+  assert.equal(truncRetryScheduled, false, 'send-then-truncated-stdout MUST NOT schedule retry')
+  assert.equal(readdirSync(claudeNotifySpoolDir(pd)).length, 0)
+  assert.equal(readFileSync(truncCallsFile, 'utf8').trim().split('\n').length, 1)
+  const stTrunc = readClaudeNotifyStatus(pd)
+  assert.equal(stTrunc.last_result.ok, false)
+  assert.equal(stTrunc.last_result.reason, 'cli_output_truncated')
+  assert.equal(stTrunc.last_seq_by_room['r-cli-truncated'], undefined)
 })
