@@ -151,15 +151,16 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
   assert.equal(uidRes.ok, false)
   assert.equal(uidRes.reason, 'socket_uid_mismatch')
 
-  // Valid send succeeds
-  const okRes = await sendViaClaudeSocket({
+  // Clean close with zero reply bytes MUST fail closed as indeterminate (uds_no_ack)
+  const emptyCloseRes = await sendViaClaudeSocket({
     socketPath: sockPath,
     token: 'tok-123',
     wakeText: '[agent-room-wake] test',
   })
-  assert.equal(okRes.ok, true)
-  assert.equal(okRes.transport, 'uds')
-  assert.equal(okRes.acked, false)
+  assert.equal(emptyCloseRes.ok, false)
+  assert.equal(emptyCloseRes.transport, 'uds')
+  assert.equal(emptyCloseRes.indeterminate, true)
+  assert.equal(emptyCloseRes.reason, 'uds_no_ack')
   await waitFor(() => received.length === 2, 'UDS 2 NDJSON lines')
   assert.deepEqual(received[0], { type: 'auth', token: 'tok-123' })
   assert.equal(received[1].type, 'user')
@@ -454,7 +455,7 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
   assert.equal(releaseDrainLock(lock4.lockPath, lock4.nonce, lock4.dev, lock4.ino), true)
 
   await runCli(
-    ['claude-notify', 'install', '--target', 'sess-a', '--cooldown-ms', '10000', '--hourly-cap', '2', '--plugin-data', pluginData],
+    ['claude-notify', 'install', '--prefer-uds', '--target', 'sess-a', '--cooldown-ms', '10000', '--hourly-cap', '2', '--plugin-data', pluginData],
     { pluginDataDir: pluginData, output: new PassThrough(), errorOutput: new PassThrough(), env: process.env },
   )
 
@@ -513,7 +514,7 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
     pluginDataDir: pluginData,
     nowMs: () => clock + 10,
     listLiveSessions: () => [{ session_id: 'sess-a', socket_path: '/tmp/fake.sock', token: 'tok' }],
-    sendSocketFn: async () => ({ ok: true, transport: 'uds', acked: false, durationMs: 3 }),
+    sendSocketFn: async () => ({ ok: true, transport: 'uds', acked: true, durationMs: 3 }),
   })
   assert.equal(trailingRes.ok, true)
   assert.equal(trailingRes.transport, 'uds')
@@ -904,9 +905,10 @@ test('drainSpool partitions exhausted retries from fresh rooms and persists over
   const expectedDropped = 1 + (totalEnqueues - jsonSpool.length)
   assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, expectedDropped)
 
-  // Drain folds .drop markers into status cleanly and removes consumed .drop files
+  // Drain (default CLI transport, skips live UDS unless prefer_uds: true) folds .drop markers cleanly
   const drainRes = await drainSpool({
     pluginDataDir: pluginData,
+    env: { CLAUDE_BIN: '/fake/claude' },
     listLiveSessions: () => [{
       scope: 's1',
       session_name: 'alpha',
@@ -915,10 +917,12 @@ test('drainSpool partitions exhausted retries from fresh rooms and persists over
       socket_path: '/tmp/fake.sock',
       token: 'tok-1234',
     }],
-    sendSocketFn: async () => ({ ok: true, transport: 'uds', durationMs: 2 }),
+    sendSocketFn: async () => { throw new Error('UDS must not be invoked when prefer_uds is false') },
+    sendCliFn: async () => ({ ok: true, transport: 'cli', sendCount: 1, durationMs: 2 }),
     nowMs: () => 25_000,
   })
   assert.equal(drainRes.ok, true)
+  assert.equal(drainRes.transport, 'cli')
   assert.equal(readdirSync(spoolDir).filter(name => name.endsWith('.drop')).length, 0)
   assert.equal(readClaudeNotifyStatus(pluginData).dropped_count, expectedDropped)
 })
@@ -1309,7 +1313,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   const lockDir = makeTempDir(t, 'cn-spool-busy-')
   const lockPd = join(lockDir, 'pdata')
   mkdirSync(lockPd, { mode: 0o700 })
-  writeClaudeNotifyConfig(lockPd, { target: 'alpha', cooldown_ms: 0 })
+  writeClaudeNotifyConfig(lockPd, { target: 'alpha', prefer_uds: true, cooldown_ms: 0 })
   enqueueWake({ pluginDataDir: lockPd, roomId: 'r-once', seq: 1, trusted: true })
   enqueueWake({ pluginDataDir: lockPd, roomId: 'r-backlog', seq: null, trusted: false })
 
@@ -1323,7 +1327,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
       sendCount += 1
       heldSpoolLock = acquireSpoolLock(lockPd, { waitMs: 30 })
       assert.equal(heldSpoolLock.acquired, true)
-      return { ok: true, transport: 'uds', acked: false, durationMs: 1 }
+      return { ok: true, transport: 'uds', acked: true, durationMs: 1 }
     },
   })
   assert.equal(busyDrain.ok, false)
@@ -1356,7 +1360,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
     listLiveSessions: () => [{ session_name: 'alpha', session_id: 'sid-a', socket_path: '/tmp/a.sock', token: 'tok' }],
     sendSocketFn: async () => {
       sendCount += 1
-      return { ok: true, transport: 'uds', acked: false, durationMs: 1 }
+      return { ok: true, transport: 'uds', acked: true, durationMs: 1 }
     },
   })
   assert.equal(followUpDrain.reason, 'empty_spool')
@@ -1369,7 +1373,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   const idemPd = join(idemDir, 'pdata')
   const idemSpool = claudeNotifySpoolDir(idemPd)
   mkdirSync(idemSpool, { recursive: true, mode: 0o700 })
-  writeClaudeNotifyConfig(idemPd, { target: 'alpha', cooldown_ms: 0 })
+  writeClaudeNotifyConfig(idemPd, { target: 'alpha', prefer_uds: true, cooldown_ms: 0 })
   const dropFilePath = join(idemSpool, '000000000000100-1-unlinked.drop')
   writeFileSync(dropFilePath, `${JSON.stringify({ dropped: 4 })}\n`, { mode: 0o600 })
   const dStat = lstatSync(dropFilePath)
@@ -1392,7 +1396,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   const idemDrain = await drainSpool({
     pluginDataDir: idemPd,
     listLiveSessions: () => [{ session_name: 'alpha', session_id: 'sid-a', socket_path: '/tmp/a.sock', token: 'tok' }],
-    sendSocketFn: async () => ({ ok: true, transport: 'uds', acked: false, durationMs: 1 }),
+    sendSocketFn: async () => ({ ok: true, transport: 'uds', acked: true, durationMs: 1 }),
   })
   assert.equal(idemDrain.ok, true)
   assert.equal(existsSync(dropFilePath), false)
@@ -1465,7 +1469,7 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
   const indDir = makeTempDir(t, 'cn-uds-ind-')
   const indPd = join(indDir, 'pdata')
   mkdirSync(indPd, { mode: 0o700 })
-  writeClaudeNotifyConfig(indPd, { target: 'alpha', claude_path: '/fake/claude', cooldown_ms: 0 })
+  writeClaudeNotifyConfig(indPd, { target: 'alpha', prefer_uds: true, claude_path: '/fake/claude', cooldown_ms: 0 })
   const hangSock = join(indDir, 'hang.sock')
   const openConns = []
   const hangSrv = createServer(conn => { openConns.push(conn) })
@@ -1493,7 +1497,7 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
   assert.equal(drainRetryScheduled, false, 'drainSpool must NOT retry indeterminate UDS write')
 
   let sendCliCalls = 0
-  const indSend = await runClaudeNotifySend(['--target', 'alpha', '--plugin-data', indPd], {
+  const indSend = await runClaudeNotifySend(['--prefer-uds', '--target', 'alpha', '--plugin-data', indPd], {
     pluginDataDir: indPd,
     env: { CLAUDE_BIN: '/fake/claude' },
     listLiveSessions: () => liveMatch,
@@ -1504,13 +1508,14 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
   assert.equal(indSend.code, 'uds_indeterminate_timeout')
   assert.equal(sendCliCalls, 0, 'claude-notify send must NOT fall back to claude -p after indeterminate UDS write')
 
-  // 3. Clean-close unrecognized & mixed multi-frame UDS replies ALSO trigger indeterminate non-fallback in drainSpool & send
-  for (const [label, replyBody] of [
-    ['whitespace-only', '  \r\n'],
-    ['newline-only', '\n'],
-    ['unrecognized', JSON.stringify({ notice: 'ambiguous_banner' }) + '\n'],
-    ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n'],
-    ['mixed-rej-other', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ notice: 'extra' }) + '\n'],
+  // 3. Clean-close byte-empty, unrecognized & mixed multi-frame UDS replies ALL trigger indeterminate non-fallback in drainSpool & send
+  for (const [label, replyBody, expectedReason] of [
+    ['byte-empty-no-ack', '', 'uds_no_ack'],
+    ['whitespace-only', '  \r\n', 'uds_unexpected_reply'],
+    ['newline-only', '\n', 'uds_unexpected_reply'],
+    ['unrecognized', JSON.stringify({ notice: 'ambiguous_banner' }) + '\n', 'uds_unexpected_reply'],
+    ['mixed-rej-ack', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ ok: true }) + '\n', 'uds_unexpected_reply'],
+    ['mixed-rej-other', JSON.stringify({ ok: false, code: 'not_allowed' }) + '\n' + JSON.stringify({ notice: 'extra' }) + '\n', 'uds_unexpected_reply'],
   ]) {
     const weirdSock = join(indDir, `weird-${label}.sock`)
     const weirdSrv = createServer(conn => {
@@ -1533,12 +1538,12 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
     })
     assert.equal(weirdDrain.ok, false)
     assert.equal(weirdDrain.indeterminate, true, `${label} drain must be indeterminate`)
-    assert.equal(weirdDrain.reason, 'uds_unexpected_reply')
+    assert.equal(weirdDrain.reason, expectedReason)
     assert.equal(weirdDrainCli, 0, `${label}: drainSpool must NOT fall back to claude -p`)
     assert.equal(weirdRetryScheduled, false, `${label}: drainSpool must NOT retry`)
 
     let weirdSendCli = 0
-    const weirdSend = await runClaudeNotifySend(['--target', 'alpha', '--plugin-data', indPd], {
+    const weirdSend = await runClaudeNotifySend(['--prefer-uds', '--target', 'alpha', '--plugin-data', indPd], {
       pluginDataDir: indPd,
       env: { CLAUDE_BIN: '/fake/claude' },
       listLiveSessions: () => weirdMatch,
@@ -1546,9 +1551,40 @@ test('install refuses while uninstall waits on drainLock, and post-write indeter
       sendCliFn: async () => { weirdSendCli += 1; return { ok: true } },
     })
     assert.equal(weirdSend.status, 'refusal')
-    assert.equal(weirdSend.code, 'uds_unexpected_reply')
+    assert.equal(weirdSend.code, expectedReason)
     assert.equal(weirdSendCli, 0, `${label}: claude-notify send must NOT fall back to claude -p`)
   }
+
+  // 4. Without prefer_uds, runClaudeNotifySend & drainSpool skip UDS and confirm via claude -p directly
+  const defDir = makeTempDir(t, 'cn-default-cli-')
+  const defPd = join(defDir, 'pdata')
+  mkdirSync(defPd, { mode: 0o700 })
+  writeClaudeNotifyConfig(defPd, { target: 'alpha', claude_path: '/fake/claude', cooldown_ms: 0 })
+  let defUdsCalls = 0
+  let defCliCalls = 0
+  enqueueWake({ pluginDataDir: defPd, roomId: 'r-def', seq: 1, trusted: true })
+  const defDrain = await drainSpool({
+    pluginDataDir: defPd,
+    listLiveSessions: () => liveMatch,
+    sendSocketFn: async () => { defUdsCalls += 1; return { ok: true, transport: 'uds', acked: true } },
+    sendCliFn: async () => { defCliCalls += 1; return { ok: true, transport: 'cli', sendCount: 1, durationMs: 5 } },
+  })
+  assert.equal(defDrain.ok, true)
+  assert.equal(defDrain.transport, 'cli')
+  assert.equal(defDrain.uds_fallback_reason, null)
+  assert.equal(defUdsCalls, 0)
+  assert.equal(defCliCalls, 1)
+
+  const defSend = await runClaudeNotifySend(['--target', 'alpha', '--plugin-data', defPd], {
+    pluginDataDir: defPd,
+    env: { CLAUDE_BIN: '/fake/claude' },
+    listLiveSessions: () => liveMatch,
+    sendSocketFn: async () => { defUdsCalls += 1; return { ok: true, transport: 'uds', acked: true } },
+    sendCliFn: async () => { defCliCalls += 1; return { ok: true, transport: 'cli', sendCount: 1, durationMs: 5 } },
+  })
+  assert.equal(defSend.status, 'ok')
+  assert.equal(defUdsCalls, 0)
+  assert.equal(defCliCalls, 2)
 })
 
 test('doctor and readClaudeNotifyStatus are side-effect free and leave malformed .drop artifacts untouched until mutating spool ops', async t => {
@@ -1614,4 +1650,21 @@ test('doctor and readClaudeNotifyStatus are side-effect free and leave malformed
   assert.throws(() => lstatSync(symDrop), /ENOENT/)
   assert.throws(() => lstatSync(bigDrop), /ENOENT/)
   assert.equal(existsSync(validDrop), true)
+
+  // 4. Invalid .json spool entries (symlink & oversized) are explicitly unlinked by readSpoolEntries during drainSpool
+  const symJson = join(spoolDir, '000000000000001-1-bad-sym.json')
+  symlinkSync(outsideTarget, symJson)
+  const bigJson = join(spoolDir, '000000000000002-1-bad-big.json')
+  writeFileSync(bigJson, Buffer.alloc(17_000, 'y'), { mode: 0o600 })
+  let cliDeliveries = 0
+  const drainPruned = await drainSpool({
+    pluginDataDir: pd,
+    env: { CLAUDE_BIN: '/fake/claude' },
+    sendCliFn: async () => { cliDeliveries += 1; return { ok: true, transport: 'cli', sendCount: 1, durationMs: 4 } },
+    nowMs: () => 200_000,
+  })
+  assert.equal(drainPruned.ok, true)
+  assert.equal(cliDeliveries, 1)
+  assert.throws(() => lstatSync(symJson), /ENOENT/)
+  assert.throws(() => lstatSync(bigJson), /ENOENT/)
 })

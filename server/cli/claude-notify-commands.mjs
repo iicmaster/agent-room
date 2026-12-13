@@ -135,7 +135,7 @@ function spawnDetachedDrain({ effectiveDir, env = process.env, delayMs = 0, spaw
 
 export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.env, spoolWaitMs = 400, alive } = {}) {
   const parsed = parseArgs(tokens, {
-    booleanFlags: ['--force', '--i-understand-autonomous-wake'],
+    booleanFlags: ['--force', '--i-understand-autonomous-wake', '--prefer-uds'],
     valueFlags: ['--plugin-data', '--target', '--model', '--effort', '--permission-mode', '--cooldown-ms', '--hourly-cap', '--claude-path'],
   })
   if (parsed.error) return usage('install', parsed.error)
@@ -236,6 +236,7 @@ export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.en
       effort,
       permission_mode: permissionMode,
       allow_autonomous_wake: allowAutonomousWake,
+      prefer_uds: parsed.options['--prefer-uds'] === true,
       cooldown_ms: cooldownMs,
       hourly_cap: hourlyCap,
       claude_path: claudePath,
@@ -261,6 +262,7 @@ export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.en
         effort: config.effort,
         permission_mode: config.permission_mode,
         allow_autonomous_wake: config.allow_autonomous_wake,
+        prefer_uds: config.prefer_uds,
         claude_path: config.claude_path,
         notify_config_path: existingNotify.path,
         claude_notify_config_path: claudeNotifyConfigPath(resolvedPluginData),
@@ -488,7 +490,7 @@ export async function runClaudeNotifySend(tokens, {
   sendCliFn = sendViaClaudeCli,
 } = {}) {
   const parsed = parseArgs(tokens, {
-    booleanFlags: ['--held'],
+    booleanFlags: ['--held', '--prefer-uds'],
     valueFlags: ['--plugin-data', '--target', '--room', '--seq', '--from', '--model'],
   })
   if (parsed.error) return usage('send', parsed.error)
@@ -509,8 +511,9 @@ export async function runClaudeNotifySend(tokens, {
   const liveSessions = await (listLiveSessions ? listLiveSessions() : listLiveClaudeMessagingStates(effectiveDir))
   const socketMatch = matchLiveSocketTarget(liveSessions, target)
 
+  const preferUds = parsed.options['--prefer-uds'] === true || config.prefer_uds === true
   let result = null
-  if (socketMatch.matched) {
+  if (preferUds && socketMatch.matched) {
     result = await sendSocketFn({
       socketPath: socketMatch.matched.socket_path,
       token: socketMatch.matched.token,
@@ -526,7 +529,7 @@ export async function runClaudeNotifySend(tokens, {
     )
   }
   if (!result || !result.ok) {
-    const udsReason = result ? result.reason : socketMatch.reason
+    const udsReason = result ? result.reason : (preferUds ? socketMatch.reason : null)
     const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
     const expectedCandidates = target
       ? [target]
@@ -536,7 +539,7 @@ export async function runClaudeNotifySend(tokens, {
     if (expectedCandidates.length === 0) {
       return refusal(
         'send',
-        udsReason || 'target_unverified',
+        udsReason || socketMatch.reason || 'target_unverified',
         'no deterministic target is configured or matched; pass --target <name> or run inside a Claude session with SessionStart socket capture',
         { uds_fallback_reason: udsReason },
       )
@@ -620,6 +623,7 @@ export async function runClaudeNotifyStatus(tokens, {
       model: config?.model ?? CLAUDE_NOTIFY_DEFAULT_MODEL,
       permission_mode: config?.permission_mode ?? null,
       allow_autonomous_wake: config?.allow_autonomous_wake === true,
+      prefer_uds: config?.prefer_uds === true,
       tier3_status: tier3.status,
       tier3_provenance: tier3.provenance ?? null,
       shadowed_by_env: typeof env?.AGENT_ROOM_NOTIFY_CMD === 'string' && env.AGENT_ROOM_NOTIFY_CMD.length > 0,

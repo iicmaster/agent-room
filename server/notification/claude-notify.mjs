@@ -283,7 +283,7 @@ export async function sendViaClaudeSocket({
         return
       }
       if (replyBuf.length === 0) {
-        finish({ ok: true, transport: 'uds', acked: false })
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_no_ack' })
         return
       }
       const trimmed = replyBuf.trim()
@@ -1288,9 +1288,7 @@ function readSpoolEntries(spoolDir) {
     try {
       const info = lstatSync(filePath)
       if (info.isSymbolicLink() || !info.isFile() || info.size > SPOOL_FILE_MAX_BYTES) {
-        if (prune) {
-          try { unlinkSync(filePath) } catch { /* ignore */ }
-        }
+        try { unlinkSync(filePath) } catch { /* ignore */ }
         continue
       }
       const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
@@ -1723,7 +1721,8 @@ export async function drainSpool({
           break
         }
 
-        // 1. Direct UDS fast-path
+        // 1. Live session matching + optional opt-in Direct UDS fast-path
+        //    (requires prefer_uds === true and positive JSON ACK from peer).
         let liveSessions = []
         try {
           liveSessions = await listLiveSessions()
@@ -1731,7 +1730,8 @@ export async function drainSpool({
           liveSessions = []
         }
         const socketMatch = matchLiveSocketTarget(liveSessions, target, { preferredScope })
-        if (socketMatch.matched) {
+        const preferUds = effectiveConfig.prefer_uds === true
+        if (preferUds && socketMatch.matched) {
           try {
             result = await sendSocketFn({
               socketPath: socketMatch.matched.socket_path,
@@ -1744,13 +1744,13 @@ export async function drainSpool({
           }
         }
 
-        // 2. Fallback to one-shot `claude -p --model haiku` (NEVER on indeterminate UDS outcome)
+        // 2. Verified one-shot `claude -p --model haiku` transport (default, or fallback after non-indeterminate UDS failure)
         if (!result || (!result.ok && result.indeterminate !== true)) {
           if (isUninstallRequested(pluginDataDir, { hadConfig })) {
             uninstalledAbort = true
             break
           }
-          const udsReason = result ? result.reason : socketMatch.reason
+          const udsReason = result ? result.reason : (preferUds ? socketMatch.reason : null)
           const boundTarget = target ?? (socketMatch.matched?.session_name || socketMatch.matched?.session_id || null)
           const expectedCandidates = target
             ? [target]
