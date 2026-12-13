@@ -424,6 +424,7 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     timeoutMs: 120,
   })
   assert.equal(slowRes.ok, false)
+  assert.equal(slowRes.indeterminate, true)
   assert.equal(slowRes.reason, 'cli_timeout')
 })
 
@@ -550,7 +551,7 @@ test('Spool atomic publish, deferred cooldown trailing-edge, nonce lock, UDS->CL
     nowMs: () => clock + 10,
     listLiveSessions: () => [{ session_id: 'sess-a', socket_path: '/tmp/fake.sock', token: 'tok' }],
     sendSocketFn: async () => ({ ok: false, transport: 'uds', reason: 'ECONNREFUSED', durationMs: 2 }),
-    sendCliFn: async () => ({ ok: false, transport: 'cli', reason: 'cli_timeout', durationMs: 20 }),
+    sendCliFn: async () => ({ ok: false, transport: 'cli', reason: 'spawn_error', durationMs: 20 }),
     scheduleDelayedDrainFn: d => retryDelays.push(d),
   })
   assert.equal(fail1.ok, false)
@@ -1682,4 +1683,75 @@ test('doctor and readClaudeNotifyStatus are side-effect free and leave malformed
   assert.equal(cliDeliveries, 1)
   assert.throws(() => lstatSync(symJson), /ENOENT/)
   assert.throws(() => lstatSync(bigJson), /ENOENT/)
+})
+
+test('post-spawn CLI timeout and nonzero exit after SendMessage side effect stay indeterminate with zero retries', async t => {
+  const dir = makeTempDir(t, 'cn-cli-ind-')
+  const pd = join(dir, 'pdata')
+  mkdirSync(pd, { mode: 0o700 })
+
+  // 1. Send-then-timeout: stub emits SendMessage tool_use, creates PreToolUse guard marker, then hangs
+  const timeoutDir = join(dir, 't')
+  mkdirSync(timeoutDir, { mode: 0o700 })
+  const timeoutCallsFile = join(dir, 'timeout-calls.txt')
+  const timeoutStub = makeFakeClaudeStub(timeoutDir, `
+import { appendFileSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(timeoutCallsFile)}, 'call\\n')
+if (process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER) {
+  writeFileSync(process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER, '')
+}
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's1', name: 'SendMessage', input: { to: 'alpha', message: process.argv.at(-1) } }] } }))
+setTimeout(() => {}, 10_000)
+`)
+  writeClaudeNotifyConfig(pd, { target: 'alpha', claude_path: timeoutStub, cooldown_ms: 0 })
+  enqueueWake({ pluginDataDir: pd, roomId: 'r-cli-timeout', seq: 1, trusted: true, nowMs: () => 10_000 })
+  let timeoutRetryScheduled = false
+  const timeoutDrain = await drainSpool({
+    pluginDataDir: pd,
+    env: { PATH: process.env.PATH, CLAUDE_BIN: timeoutStub },
+    sendCliFn: opts => sendViaClaudeCli({ ...opts, timeoutMs: 600 }),
+    scheduleDelayedDrainFn: () => { timeoutRetryScheduled = true },
+    nowMs: () => 11_000,
+  })
+  assert.equal(timeoutDrain.ok, false)
+  assert.equal(timeoutDrain.indeterminate, true)
+  assert.equal(timeoutDrain.reason, 'cli_timeout')
+  assert.equal(timeoutRetryScheduled, false, 'send-then-timeout MUST NOT schedule retry')
+  assert.equal(readdirSync(claudeNotifySpoolDir(pd)).length, 0)
+  assert.equal(readFileSync(timeoutCallsFile, 'utf8').trim().split('\n').length, 1)
+  const stTimeout = readClaudeNotifyStatus(pd)
+  assert.equal(stTimeout.last_result.ok, false)
+  assert.equal(stTimeout.last_seq_by_room['r-cli-timeout'], undefined)
+
+  // 2. Send-then-nonzero-exit: stub emits SendMessage tool_use, creates guard marker, then exits 1
+  const exitDir = join(dir, 'e')
+  mkdirSync(exitDir, { mode: 0o700 })
+  const exitCallsFile = join(dir, 'exit-calls.txt')
+  const exitStub = makeFakeClaudeStub(exitDir, `
+import { appendFileSync, writeFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(exitCallsFile)}, 'call\\n')
+if (process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER) {
+  writeFileSync(process.env.AGENT_ROOM_CLAUDE_NOTIFY_GUARD_MARKER, '')
+}
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's2', name: 'SendMessage', input: { to: 'alpha', message: process.argv.at(-1) } }] } }))
+process.exit(1)
+`)
+  writeClaudeNotifyConfig(pd, { target: 'alpha', claude_path: exitStub, cooldown_ms: 0 })
+  enqueueWake({ pluginDataDir: pd, roomId: 'r-cli-exit', seq: 2, trusted: true, nowMs: () => 25_000 })
+  let exitRetryScheduled = false
+  const exitDrain = await drainSpool({
+    pluginDataDir: pd,
+    env: { PATH: process.env.PATH, CLAUDE_BIN: exitStub },
+    scheduleDelayedDrainFn: () => { exitRetryScheduled = true },
+    nowMs: () => 26_000,
+  })
+  assert.equal(exitDrain.ok, false)
+  assert.equal(exitDrain.indeterminate, true)
+  assert.equal(exitDrain.reason, 'exit:1')
+  assert.equal(exitRetryScheduled, false, 'send-then-nonzero-exit MUST NOT schedule retry')
+  assert.equal(readdirSync(claudeNotifySpoolDir(pd)).length, 0)
+  assert.equal(readFileSync(exitCallsFile, 'utf8').trim().split('\n').length, 1)
+  const stExit = readClaudeNotifyStatus(pd)
+  assert.equal(stExit.last_result.ok, false)
+  assert.equal(stExit.last_seq_by_room['r-cli-exit'], undefined)
 })

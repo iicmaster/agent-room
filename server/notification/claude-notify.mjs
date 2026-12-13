@@ -80,6 +80,8 @@ const NON_RETRYABLE_DELIVERY_REASONS = new Set([
   'multiple_sends_rejected',
   'send_pretool_blocked',
   'recipient_unverified',
+  'cli_timeout',
+  'cli_output_truncated',
 ])
 
 export function hasControlChars(value) {
@@ -724,6 +726,7 @@ export function sendViaClaudeCli({
     let timedOut = false
     let stdout = ''
     let stdoutBytes = 0
+    let stdoutTruncated = false
     let child = null
     let timer = null
     let abortTimer = null
@@ -752,7 +755,7 @@ export function sendViaClaudeCli({
     timer = setTimeout(() => {
       timedOut = true
       killProcessGroup(child)
-      finish({ ok: false, transport: 'cli', reason: 'cli_timeout' })
+      finish({ ok: false, transport: 'cli', indeterminate: true, reason: 'cli_timeout' })
     }, timeoutMs)
     timer.unref?.()
 
@@ -773,6 +776,8 @@ export function sendViaClaudeCli({
       if (stdoutBytes + bufLen <= CLI_OUTPUT_MAX_BYTES) {
         stdout += chunk
         stdoutBytes += bufLen
+      } else {
+        stdoutTruncated = true
       }
     })
     child.stderr?.on('data', () => {})
@@ -782,12 +787,18 @@ export function sendViaClaudeCli({
     })
     child.on('close', (code, signal) => {
       if (timedOut) return
+      const markerCreated = existsSync(sendMarkerPath)
       if (code !== 0) {
         finish({
           ok: false,
           transport: 'cli',
+          indeterminate: true,
           reason: signal ? `signal:${signal}` : `exit:${code ?? 'unknown'}`,
         })
+        return
+      }
+      if (stdoutTruncated) {
+        finish({ ok: false, transport: 'cli', indeterminate: true, reason: 'cli_output_truncated' })
         return
       }
       const parsed = parseStreamJsonDelivery(stdout, {
@@ -795,9 +806,11 @@ export function sendViaClaudeCli({
         expectedMessage: wakeText,
       })
       if (!parsed.ok) {
+        const ambiguous = markerCreated || (parsed.sendCount > 0 && parsed.reason !== 'send_pretool_blocked')
         finish({
           ok: false,
           transport: 'cli',
+          ...(ambiguous ? { indeterminate: true } : {}),
           reason: parsed.reason,
           sendCount: parsed.sendCount,
           costUsd: parsed.costUsd,
