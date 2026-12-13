@@ -149,7 +149,10 @@ function isStructuredSocketRejection(doc) {
   return doc.ok === false && typeof doc.code === 'string' && doc.code.length > 0
 }
 
-function isStructuredSocketAck(doc) {
+const STRICT_SOCKET_ACK_LINE = /^\{[ \t\r\n]*"ok"[ \t\r\n]*:[ \t\r\n]*true[ \t\r\n]*\}$/
+
+function isStructuredSocketAck(doc, rawLine) {
+  if (typeof rawLine !== 'string' || !STRICT_SOCKET_ACK_LINE.test(rawLine.trim())) return false
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
   if (doc.ok !== true) return false
   const keys = Object.keys(doc)
@@ -309,7 +312,7 @@ export async function sendViaClaudeSocket({
           continue
         }
         const rej = isStructuredSocketRejection(parsed)
-        const ack = isStructuredSocketAck(parsed)
+        const ack = isStructuredSocketAck(parsed, line)
         if (rej) hasRej = true
         if (ack) hasAck = true
         if (!rej && !ack) hasOther = true
