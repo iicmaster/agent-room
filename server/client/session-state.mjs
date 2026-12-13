@@ -28,6 +28,7 @@ import {
   closeSync,
   existsSync,
   openSync,
+  readdirSync,
   realpathSync,
   renameSync,
   statSync,
@@ -35,9 +36,10 @@ import {
   writeSync,
 } from 'node:fs'
 import { hostname } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 
 import {
+  CLAUDE_MESSAGING_FILENAME,
   CLIENT_CONFIG_MAX_BYTES,
   SESSION_ADDRESS_PATTERN,
   SESSION_CAPABILITY_PATTERN,
@@ -441,5 +443,111 @@ export function machineLabel({ env = process.env, host = hostname() } = {}) {
   const sanitized = source.replace(/[^A-Za-z0-9_.-]/g, '-').replace(/^[^A-Za-z0-9]+/, '')
   const bounded = sanitized.slice(0, SESSION_MACHINE_MAX).replace(/[^A-Za-z0-9_.-]$/g, '')
   return bounded.length > 0 && SESSION_MACHINE_PATTERN.test(bounded) ? bounded : 'localhost'
+}
+
+function hasControlOrNul(value) {
+  return /[\u0000-\u001f\u007f]/.test(value)
+}
+
+export function claudeMessagingStatePath(pluginDataDir, scope) {
+  return sessionScopeFilePath(pluginDataDir, scope, CLAUDE_MESSAGING_FILENAME)
+}
+
+/**
+ * Persist Claude Code's per-session inbox socket + auth token for this scope
+ * (0700 dir, 0600 atomic write). Never logs token values.
+ */
+export function writeClaudeMessagingState({
+  pluginDataDir,
+  scope,
+  sessionId = null,
+  sessionName = null,
+  socketPath,
+  token = null,
+  pid = null,
+  cwd = null,
+  nowMs = () => Date.now(),
+} = {}) {
+  if (!pluginDataDir) throw new AgentRoomRuntimeError('invalid_argument', 'pluginDataDir is required')
+  if (typeof socketPath !== 'string' || socketPath.length === 0 || !isAbsolute(socketPath) || hasControlOrNul(socketPath)) {
+    throw new AgentRoomRuntimeError('invalid_argument', 'socketPath must be a clean absolute path')
+  }
+  const safeToken = typeof token === 'string' && token.length > 0 && !hasControlOrNul(token) ? token : null
+  const safeSessionId = typeof sessionId === 'string' && sessionId.length > 0 && !hasControlOrNul(sessionId) ? sessionId : null
+  const safeSessionName = typeof sessionName === 'string' && sessionName.trim().length > 0 && !hasControlOrNul(sessionName) ? sessionName.trim() : null
+  const safeCwd = typeof cwd === 'string' && cwd.length > 0 && !hasControlOrNul(cwd) ? safeRealpath(cwd) : null
+  const safePid = Number.isSafeInteger(pid) && pid > 1 ? pid : null
+  const payload = {
+    version: 1,
+    scope: assertSafeSessionScope(scope),
+    session_id: safeSessionId,
+    session_name: safeSessionName,
+    socket_path: socketPath,
+    token: safeToken,
+    pid: safePid,
+    cwd: safeCwd,
+    updated_at: new Date(nowMs()).toISOString(),
+  }
+  atomicWriteJson(claudeMessagingStatePath(pluginDataDir, scope), payload)
+  return payload
+}
+
+export function readClaudeMessagingState(pluginDataDir, scope) {
+  if (!pluginDataDir) return null
+  const path = claudeMessagingStatePath(pluginDataDir, scope)
+  if (!existsSync(path)) return null
+  try {
+    const value = readJsonFile(path, { maxBytes: CLIENT_CONFIG_MAX_BYTES })
+    if (!value || typeof value !== 'object' || value.version !== 1) return null
+    if (typeof value.socket_path !== 'string' || !isAbsolute(value.socket_path) || hasControlOrNul(value.socket_path)) {
+      return null
+    }
+    return {
+      version: 1,
+      scope: typeof value.scope === 'string' ? assertSafeSessionScope(value.scope) : assertSafeSessionScope(scope),
+      session_id: typeof value.session_id === 'string' ? value.session_id : null,
+      session_name: typeof value.session_name === 'string' ? value.session_name : null,
+      socket_path: value.socket_path,
+      token: typeof value.token === 'string' && !hasControlOrNul(value.token) ? value.token : null,
+      pid: Number.isSafeInteger(value.pid) && value.pid > 1 ? value.pid : null,
+      cwd: typeof value.cwd === 'string' ? value.cwd : null,
+      updated_at: typeof value.updated_at === 'string' ? value.updated_at : null,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * List live per-scope Claude Code messaging socket records under
+ * PLUGIN_DATA/sessions/<scope>/claude-messaging.json, filtering dead PIDs.
+ */
+export function listLiveClaudeMessagingStates(pluginDataDir, { alive = isPidAlive } = {}) {
+  if (!pluginDataDir) return []
+  const dir = sessionsDirectoryPath(pluginDataDir)
+  if (!existsSync(dir)) return []
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const results = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+    let scope
+    try {
+      scope = assertSafeSessionScope(entry.name)
+    } catch {
+      continue
+    }
+    const state = readClaudeMessagingState(pluginDataDir, scope)
+    if (!state) continue
+    if (state.pid !== null && alive(state.pid) !== true) continue
+    if (!existsSync(state.socket_path)) continue
+    results.push(state)
+  }
+  results.sort((a, b) => (Date.parse(b.updated_at ?? '') || 0) - (Date.parse(a.updated_at ?? '') || 0))
+  return results
 }
 

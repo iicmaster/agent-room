@@ -144,6 +144,7 @@ import { runDmCommand, runReadFamilyCommand, runSendFamilyCommand, runSessionVer
 import { runBootstrapCommand } from './bootstrap-commands.mjs'
 import { runDoctorCommand } from './doctor-commands.mjs'
 import { runQualifyCommand } from './qualify-commands.mjs'
+import { runClaudeNotifyFamilyCommand } from './claude-notify-commands.mjs'
 
 const OK_STATUS = 200
 // The collision status is owned by the constants table (chat_id_taken), never restated.
@@ -658,6 +659,13 @@ Commands:
       24 hours. Offline/401 is NOT a revoke. At most 100 scopes per 100 ms.
       Mutating by design - doctor stays strictly read-only.
 
+  agent-room claude-notify <install|uninstall|enqueue|drain|send|status|guard>
+      Hybrid Claude Code cross-session notification bridge (Tier 3). Fast path
+      delivers metadata-only wakes directly over CLAUDE_CODE_MESSAGING_SOCKET
+      (captured by hook session-start); falls back to one-shot
+      "claude -p --model haiku" (ListAgents + SendMessage, recursion-proof,
+      isolated cwd). Both trusted and held events wake metadata-only.
+
   agent-room doctor [--json]
       Read-only one-shot diagnosis of every notification axis (auth, send,
       notify tiers 1A/1B/2/3 + the honest enforced gate, write_queue, nofile,
@@ -925,7 +933,7 @@ export async function main(argv = process.argv.slice(2), {
     process.exitCode = outcome.status === 'usage' ? 2 : (outcome.exitCode ?? (outcome.status === 'ok' ? 0 : 1))
     return outcome
   }
-  if (command === 'invite' || command === 'remote' || command === 'ban' || command === 'unban' || command === 'capacity' || command === 'viewer' || command === 'session' || command === 'session-principals' || command === 'wait' || command === 'wake-reset' || command === 'gc' || command === 'send' || command === 'read' || command === 'dm' || command === 'sessions' || command === 'bootstrap') {
+  if (command === 'invite' || command === 'remote' || command === 'ban' || command === 'unban' || command === 'capacity' || command === 'viewer' || command === 'session' || command === 'session-principals' || command === 'wait' || command === 'wake-reset' || command === 'gc' || command === 'send' || command === 'read' || command === 'dm' || command === 'sessions' || command === 'bootstrap' || command === 'claude-notify') {
     let outcome = command === 'invite'
       ? await runInviteFamilyCommand(subcommand, argv.slice(2), deps)
       : command === 'remote'
@@ -956,7 +964,9 @@ export async function main(argv = process.argv.slice(2), {
                         ? await runSessionsCommand(argv.slice(1), deps)
                         : command === 'bootstrap'
                           ? await runBootstrapCommand(argv.slice(1), deps)
-                          : await runBanFamilyCommand(command, argv.slice(1), deps)
+                          : command === 'claude-notify'
+                            ? await runClaudeNotifyFamilyCommand(subcommand, argv.slice(2), deps)
+                            : await runBanFamilyCommand(command, argv.slice(1), deps)
     if (outcome.status === 'ok') {
       if (typeof outcome.afterFlush === 'function') {
         // Story 2.1's flush-then-advance contract: the receipt reaches stdout

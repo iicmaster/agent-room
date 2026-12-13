@@ -2,6 +2,24 @@
 
 All notable changes to Agent Room are documented in this file.
 
+## 1.3.0 - 2026-12-13
+
+Hybrid Claude Code cross-session notification bridge (`agent-room claude-notify`) for waking idle and busy Claude Code sessions via recursion-proof one-shot `claude -p --model haiku` (verified default) with opt-in `--prefer-uds` Direct UDS transport requiring a positive JSON ACK.
+
+### Added
+
+- **Hybrid Claude Code cross-session notification bridge (`server/notification/claude-notify.mjs`, `server/cli/claude-notify-commands.mjs`, `server/cli/agent-room.mjs`)**: Added `agent-room claude-notify <install|uninstall|enqueue|drain|send|status|guard>` with Tier-3 `notify-config.json` integration.
+  - **One-shot `claude -p --model haiku` (verified default)**: Invoked in an isolated `0700` working directory with `--strict-mcp-config`, `--setting-sources ""`, `--tools ListAgents,SendMessage`, inline `--settings` (`crossSessionInbound: "refuse"` and a `PreToolUse` `SendMessage` command guard `agent-room claude-notify guard` enforcing single-send, exact target match, and SHA-256 wake-text binding before side effects), recursion-prevention env flags, and `--output-format stream-json --verbose` verification requiring one succeeded `SendMessage` matching the expected target.
+  - **Opt-in Direct UDS (`--prefer-uds`)**: Connects to a live target session's Unix domain socket (`CLAUDE_CODE_MESSAGING_SOCKET`) using `node:net`, verifies regular socket + non-symlink + same-UID ownership + required auth token, sends a metadata-only NDJSON wake, and confirms delivery only on a positive structured JSON ACK (`{"ok":true}`); byte-empty closes fail closed as `indeterminate: true` (`uds_no_ack`) without claiming delivery or firing duplicate CLI fallback.
+  - **Loop, concurrency, and safety guards**: Atomic `.tmp` → `rename` spooling, `linkSync` single-flight nonce lock with `utimes` heartbeat, deferred cooldown trailing-edge scheduling (`--delay-ms`, 60 s default cooldown), 30/hr cap with `dropped_count`, `(room_id, seq)` dedupe, metadata-only wake notices for both trusted and held messages (never message bodies), opt-in `--i-understand-autonomous-wake` gate for `bypassPermissions`, and `AGENT_ROOM_CLAUDE_NOTIFY=off` emergency kill switch.
+- **SessionStart messaging socket capture (`server/client/session-state.mjs`, `server/cli/hook-commands.mjs`)**: Fail-open capture of `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `session_id`, `session_name`, `pid`, and `cwd` into `0600` per-scope `claude-messaging.json`, with dead-PID filtering in `listLiveClaudeMessagingStates` and redacted `has_token` reporting.
+- **Doctor & documentation (`server/cli/doctor-commands.mjs`, `README.md`)**: Surfaced optional `claude_notify` status inside Tier-3 `doctor` output and documented `claude-notify` installation, `crossSessionInbound` / permission-class alignment, and safety controls.
+- **Automated test suite (`tests/claude-notify.test.mjs`)**: Added end-to-end, unit, concurrency, security-boundary, and real `runTier3Notify` / `startNotifier` tests using local Unix domain sockets and executable stubs.
+
+### Changed
+
+- **Tier-3 `notify-config.json` discovery & kill-switch env allowlist (`server/notification/notifier.mjs`, `server/constants.mjs`)**: `startNotifier` now resolves `resolveNotifyConfig({ env, pluginDataDir })` (cached for 1 s) so `PLUGIN_DATA/notify-config.json` works without requiring `AGENT_ROOM_NOTIFY_CMD`, and `NOTIFY_CHILD_ENV_ALLOWLIST` includes `AGENT_ROOM_CLAUDE_NOTIFY`.
+
 ## 1.2.0 - 2026-12-04
 
 Personal-First cross-machine trust defaults, outbound DM auto-trust, self-healing MCP held recovery, and comprehensive MCP + troubleshooting documentation.

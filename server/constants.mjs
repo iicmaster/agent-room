@@ -694,7 +694,7 @@ export const NOTIFY_ENV_ALLOWLIST = Object.freeze([
 // Benign inherited variables a child needs to start (e.g. `#!/usr/bin/env
 // node` needs PATH). Every AGENT_ROOM_* variable NOT in NOTIFY_ENV_ALLOWLIST
 // is dropped, so no token or secret can ride into the child environment.
-export const NOTIFY_CHILD_ENV_ALLOWLIST = Object.freeze(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL'])
+export const NOTIFY_CHILD_ENV_ALLOWLIST = Object.freeze(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'AGENT_ROOM_CLAUDE_NOTIFY'])
 export const NOTIFY_CONFIG_FILENAME = 'notify-config.json'
 // The five honestly-enforceable Gate labels (epic AQ-2, closed enum).
 export const NOTIFY_GATE_STATES = Object.freeze({
@@ -994,3 +994,32 @@ export const MCP_PIGGYBACK_MAX_ROOMS = 20
 // The agent-room resource URI scheme, anchored: agent-room://rooms/<room_id>.
 export const MCP_RESOURCE_URI_PREFIX = 'agent-room://rooms/'
 export const MCP_CHANNEL_SOURCE = 'agent-room'
+
+// --- Hybrid Claude Code Cross-Session Notification Bridge (claude-notify) ---
+export const CLAUDE_NOTIFY_CONFIG_FILENAME = 'claude-notify-config.json'
+export const CLAUDE_NOTIFY_STATUS_FILENAME = 'claude-notify-status.json'
+export const CLAUDE_NOTIFY_LOCK_FILENAME = 'claude-notify.lock'
+export const CLAUDE_NOTIFY_SPOOL_DIRNAME = 'claude-notify-spool'
+export const CLAUDE_NOTIFY_CWD_DIRNAME = 'claude-notify-cwd'
+export const CLAUDE_MESSAGING_FILENAME = 'claude-messaging.json'
+export const CLAUDE_NOTIFY_DEFAULT_MODEL = 'haiku'
+export const CLAUDE_NOTIFY_DEFAULT_EFFORT = 'low'
+export const CLAUDE_NOTIFY_WORKER_TIMEOUT_MS = 45_000
+export const CLAUDE_NOTIFY_UDS_TIMEOUT_MS = 3_000
+export const CLAUDE_NOTIFY_COOLDOWN_MS = 60_000
+export const CLAUDE_NOTIFY_HOURLY_CAP = 30
+export const CLAUDE_NOTIFY_LOCK_STALE_MS = 90_000
+export const CLAUDE_NOTIFY_SPOOL_MAX_FILES = 64
+export const CLAUDE_NOTIFY_MIN_VERSION = '2.1.224'
+export const CLAUDE_NOTIFY_DISABLE_ENV = 'AGENT_ROOM_CLAUDE_NOTIFY'
+export const CLAUDE_NOTIFY_OWNERSHIP_MARKER = 'agent-room-claude-notify-v1'
+export const CLAUDE_NOTIFY_ENV_SNAPSHOT_KEYS = Object.freeze([
+  'CLAUDE_CONFIG_DIR',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+])

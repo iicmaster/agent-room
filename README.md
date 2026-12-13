@@ -530,10 +530,34 @@ env PLUGIN_DATA="$session_data" AGENT_ROOM_NOTIFY_CMD=/path/wake-hook \
   `inbox.jsonl`, `sessions/<scope>/{cursors.json,loop-ledger.sqlite}`, and `realms/<realm_id>/{allowlist,held,wake-ledger}.sqlite|json`.
 - `AGENT_ROOM_DATA_DIR` is the SERVER's shared state — clients do not need distinct ones;
   every client points at the same HTTPS origin.
-- The wake hook (`AGENT_ROOM_NOTIFY_CMD`) is host-integration work: it must map THIS
+- The wake hook (`AGENT_ROOM_NOTIFY_CMD` or `PLUGIN_DATA/notify-config.json`) is host-integration work: it must map THIS
   session's messages to THAT session's native wake path — a hook that merely logs is not a
   wake integration. Hosts with no external-input surface are supported for messaging only;
   automatic wake for them is unsupported and stated as such.
+
+### Claude Code Cross-Session Notification Bridge (`claude-notify`)
+
+For Claude Code v2.1.224+ sessions (including idle sessions), `agent-room` ships a built-in Hybrid Tier-3 bridge via `agent-room claude-notify`:
+
+```bash
+# Install Tier-3 hook into PLUGIN_DATA/notify-config.json (verified `claude -p` default; pass --prefer-uds to opt in to UDS)
+agent-room claude-notify install [--target <session-name>] [--prefer-uds]
+
+# Check readiness, Claude version, live UDS sockets, and last redacted delivery status
+agent-room claude-notify status
+
+# Test one-shot wake delivery in the foreground
+agent-room claude-notify send [--target <session-name>] [--prefer-uds]
+
+# Remove claude-notify configuration (preserves foreign notify-config.json)
+agent-room claude-notify uninstall
+```
+
+- **Verified default transport & opt-in Direct UDS**:
+  1. **One-shot `claude -p --model haiku` (default)**: When a deterministic target is resolved (`--target <session-name>` or a unique live `SessionStart` UDS record), `claude-notify` spawns a recursion-proof `claude -p` (`--strict-mcp-config`, `--setting-sources ""`, `--tools ListAgents,SendMessage`, a `PreToolUse` `SendMessage` hook via `agent-room claude-notify guard` enforcing exact recipient binding + exact metadata-only `wakeText` SHA-256 + single-send lock before side effects, `crossSessionInbound: "refuse"`, isolated `0700` cwd) and requires a positive `--output-format stream-json` `SendMessage` receipt (`ok: true, transport: 'cli'`). If neither `--target` nor a unique live UDS session resolves, `claude-notify` fails closed without invoking `SendMessage`.
+  2. **Opt-in Direct UDS (`--prefer-uds`)**: `agent-room hook session-start` captures `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` into `PLUGIN_DATA/sessions/<scope>/claude-messaging.json` (`0600`). When `--prefer-uds` is enabled and a live target socket matches deterministically, `claude-notify` writes an own-child-authenticated NDJSON `auth` + `user` frame and confirms delivery ONLY on a positive structured JSON ACK (`{"ok":true}`). Empirically on Claude Code v2.1.346, the UDS socket closes with zero reply bytes (`hadError=false`) for both delivered wakes and `crossSessionInbound: "refuse"` silently dropped wakes; because zero-byte closes cannot distinguish accepted from refused wakes, byte-empty closes fail closed as indeterminate (`indeterminate: true`, `reason: 'uds_no_ack'`) alongside post-write timeouts, socket errors, and unrecognized non-empty replies (`uds_unexpected_reply`) without claiming delivery or firing duplicate CLI fallback. Pre-write errors and structured JSON peer rejections (`uds_peer_rejected`) fall back to verified `claude -p`.
+- **Permission-class & `crossSessionInbound`**: In `claude -p` mode, Claude Code's default inbound policy holds cross-session messages if the sender and receiver are in different permission-mode classes (e.g. receiver in `bypassPermissions` while sender is not). Either set `"crossSessionInbound": "accept"` on the target Claude Code session or explicitly opt in with `agent-room claude-notify install --permission-mode bypassPermissions --i-understand-autonomous-wake` (note: this lets trusted and metadata-only held wakes trigger turns without an approval prompt).
+- **Loop guards & kill switch**: Both trusted and held events wake with metadata-only notices (never message body text), instructing the receiver to read via `message_read` and never reply via `SendMessage`. Built-in guards enforce a 60 s per-target cooldown (`--cooldown-ms`), 30 wakes/hour cap (`--hourly-cap`), `(room_id, seq)` dedupe, and an emergency kill switch `AGENT_ROOM_CLAUDE_NOTIFY=off`.
 
 ## State and trust boundary
 
