@@ -36,6 +36,7 @@ import {
   ensureIsolatedClaudeCwd,
   evaluateSendMessageGuard,
   formatWakeMessage,
+  isUninstallActive,
   matchLiveSocketTarget,
   probeClaudeVersion,
   readClaudeNotifyConfig,
@@ -218,6 +219,9 @@ export function runClaudeNotifyInstall(tokens, { pluginDataDir, env = process.en
     return refusal('install', 'spool_lock_busy', 'claude-notify spool lock is busy; retry install')
   }
   try {
+    if (isUninstallActive(resolvedPluginData, ...(alive ? [{ alive }] : []))) {
+      return refusal('install', 'uninstall_in_progress', 'claude-notify uninstall is in progress; retry install once uninstall completes')
+    }
     try {
       const uninstalledPath = claudeNotifyUninstalledPath(resolvedPluginData)
       if (existsSync(uninstalledPath)) unlinkSync(uninstalledPath)
@@ -512,6 +516,14 @@ export async function runClaudeNotifySend(tokens, {
       token: socketMatch.matched.token,
       wakeText,
     })
+  }
+  if (result?.indeterminate === true) {
+    return refusal(
+      'send',
+      result.reason ?? 'uds_indeterminate_error',
+      'UDS wake outcome is indeterminate after frame write; skipping CLI fallback to avoid duplicate wake',
+      result,
+    )
   }
   if (!result || !result.ok) {
     const udsReason = result ? result.reason : socketMatch.reason

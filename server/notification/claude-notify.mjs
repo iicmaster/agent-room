@@ -210,6 +210,7 @@ export async function sendViaClaudeSocket({
     let settled = false
     let socket = null
     let timer = null
+    let writeStarted = false
     let written = false
     let peerRejected = false
     let replyBuf = ''
@@ -223,7 +224,11 @@ export async function sendViaClaudeSocket({
     }
 
     timer = setTimeout(() => {
-      finish({ ok: false, transport: 'uds', reason: 'uds_timeout' })
+      if (writeStarted && !peerRejected) {
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_timeout' })
+      } else {
+        finish({ ok: false, transport: 'uds', reason: 'uds_timeout' })
+      }
     }, timeoutMs)
     timer.unref?.()
 
@@ -234,7 +239,11 @@ export async function sendViaClaudeSocket({
       return
     }
     socket.on('error', error => {
-      finish({ ok: false, transport: 'uds', reason: error?.code ?? 'socket_error' })
+      if (writeStarted && !peerRejected) {
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_error' })
+      } else {
+        finish({ ok: false, transport: 'uds', reason: error?.code ?? 'socket_error' })
+      }
     })
     socket.on('data', chunk => {
       if (replyBuf.length < 4096) replyBuf += chunk.toString('utf8')
@@ -244,11 +253,19 @@ export async function sendViaClaudeSocket({
       }
     })
     socket.on('close', hadError => {
-      if (hadError || !written) {
-        finish({ ok: false, transport: 'uds', reason: 'socket_closed_before_write' })
+      if (peerRejected) return
+      if (!written) {
+        if (writeStarted) {
+          finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_close' })
+        } else {
+          finish({ ok: false, transport: 'uds', reason: 'socket_closed_before_write' })
+        }
         return
       }
-      if (peerRejected) return
+      if (hadError) {
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_close' })
+        return
+      }
       const trimmed = replyBuf.trim()
       if (trimmed.length === 0) {
         finish({ ok: true, transport: 'uds', acked: false })
@@ -264,6 +281,7 @@ export async function sendViaClaudeSocket({
       finish({ ok: false, transport: 'uds', reason: 'uds_unexpected_reply' })
     })
     socket.on('connect', () => {
+      writeStarted = true
       socket.end(payload, 'utf8', () => {
         written = true
       })
@@ -801,6 +819,22 @@ export function claudeNotifyUninstalledPath(pluginDataDir) {
   return join(pluginDataDir, 'claude-notify.uninstalled')
 }
 
+export function isUninstallActive(pluginDataDir, { alive = isPidAlive } = {}) {
+  if (!pluginDataDir) return false
+  const markerPath = claudeNotifyUninstallingPath(pluginDataDir)
+  if (!existsSync(markerPath)) return false
+  try {
+    const info = lstatSync(markerPath)
+    if (info.isSymbolicLink() || !info.isFile()) return true
+    const doc = readJsonFile(markerPath, { maxBytes: 16 * 1024 })
+    if (Number.isSafeInteger(doc?.pid) && doc.pid > 1 && alive(doc.pid) !== true) {
+      try { unlinkSync(markerPath) } catch { /* ignore */ }
+      return false
+    }
+  } catch { /* treat unreadable marker as active */ }
+  return true
+}
+
 function isUninstallRequested(pluginDataDir, { hadConfig = false } = {}) {
   if (!pluginDataDir) return false
   if (existsSync(claudeNotifyUninstallingPath(pluginDataDir))) return true
@@ -1290,6 +1324,18 @@ function cleanupSpoolArtifacts(spoolDir, pluginDataDir) {
     }
   } catch { /* ignore */ }
   const rawStatus = readClaudeNotifyStatusRaw(pluginDataDir)
+  const pendingUnlink = Array.isArray(rawStatus?.pending_unlink) ? rawStatus.pending_unlink : []
+  for (const name of pendingUnlink) {
+    if (
+      typeof name === 'string'
+      && name.endsWith('.json')
+      && !name.includes('/')
+      && !name.includes('\\')
+      && !name.includes('..')
+    ) {
+      try { unlinkSync(join(spoolDir, name)) } catch { /* ignore */ }
+    }
+  }
   const absorbedSet = new Set(Array.isArray(rawStatus?.last_absorbed_drops) ? rawStatus.last_absorbed_drops : [])
   const { staleFiles } = readOverflowDrops(spoolDir, { absorbedSet })
   if (staleFiles.length > 0) {
@@ -1539,7 +1585,8 @@ export async function drainSpool({
 
         if (entries.length === 0) {
           commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount, nextAbsorbedDrops }) => {
-            if (overflowNow.count > 0) {
+            const hadPendingUnlink = Array.isArray(statusNow.pending_unlink) && statusNow.pending_unlink.length > 0
+            if (overflowNow.count > 0 || hadPendingUnlink) {
               writeClaudeNotifyStatus(pluginDataDir, {
                 version: 1,
                 updated_at: new Date(tsNow).toISOString(),
@@ -1549,6 +1596,7 @@ export async function drainSpool({
                 last_wake_by_target: lastWakeByTarget,
                 last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
                 last_absorbed_drops: nextAbsorbedDrops,
+                pending_unlink: [],
               })
             }
           })
@@ -1559,7 +1607,7 @@ export async function drainSpool({
         if (coalesced.length === 0) {
           const committed = commitUnderSpoolLock(0, ({ statusNow, overflowNow, finalDroppedCount, nextAbsorbedDrops }) => {
             unlinkSpoolEntries(entries)
-            if (overflowNow.count > 0) {
+            if (overflowNow.count > 0 || (Array.isArray(statusNow.pending_unlink) && statusNow.pending_unlink.length > 0)) {
               writeClaudeNotifyStatus(pluginDataDir, {
                 version: 1,
                 updated_at: new Date(tsNow).toISOString(),
@@ -1569,6 +1617,7 @@ export async function drainSpool({
                 last_wake_by_target: lastWakeByTarget,
                 last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
                 last_absorbed_drops: nextAbsorbedDrops,
+                pending_unlink: [],
               })
             }
           })
@@ -1583,7 +1632,7 @@ export async function drainSpool({
           const remainingMs = Math.max(50, cooldownMs - (tsNow - lastTargetWake))
           deferredDelayMs = remainingMs
           lastOutcome = { ok: true, skipped: true, reason: 'cooldown_active', deferred_ms: remainingMs }
-          commitUnderSpoolLock(0, ({ finalDroppedCount, nextAbsorbedDrops }) => {
+          commitUnderSpoolLock(0, ({ statusNow, finalDroppedCount, nextAbsorbedDrops }) => {
             writeClaudeNotifyStatus(pluginDataDir, {
               version: 1,
               updated_at: new Date(tsNow).toISOString(),
@@ -1593,6 +1642,7 @@ export async function drainSpool({
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
               last_absorbed_drops: nextAbsorbedDrops,
+              pending_unlink: Array.isArray(statusNow.pending_unlink) ? statusNow.pending_unlink : [],
             })
           })
           // Leave spool files intact for the trailing-edge drain after cooldown!
@@ -1612,6 +1662,7 @@ export async function drainSpool({
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
               last_absorbed_drops: nextAbsorbedDrops,
+              pending_unlink: [],
             })
           })
           if (!committed || uninstalledAbort || spoolLockBusy) break
@@ -1648,8 +1699,8 @@ export async function drainSpool({
           }
         }
 
-        // 2. Fallback to one-shot `claude -p --model haiku`
-        if (!result || !result.ok) {
+        // 2. Fallback to one-shot `claude -p --model haiku` (NEVER on indeterminate UDS outcome)
+        if (!result || (!result.ok && result.indeterminate !== true)) {
           if (isUninstallRequested(pluginDataDir, { hadConfig })) {
             uninstalledAbort = true
             break
@@ -1722,13 +1773,50 @@ export async function drainSpool({
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
               last_absorbed_drops: nextAbsorbedDrops,
+              pending_unlink: [],
             })
           })
-          if (!committed || uninstalledAbort || spoolLockBusy) break
+          if (!committed) {
+            if (spoolLockBusy && !uninstalledAbort) {
+              // Persist delivery cursor + pending_unlink under drainLock so subsequent drains
+              // reconcile and NEVER replay a batch whose external delivery already succeeded.
+              for (const item of coalesced) {
+                if (item.seq > 0 && item.seq > (lastSeqByRoom[item.room_id] ?? -1)) {
+                  lastSeqByRoom[item.room_id] = item.seq
+                }
+              }
+              hourlyTimestamps.push(finishedAt)
+              lastWakeByTarget[targetKey] = finishedAt
+              const curRaw = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
+              const curPending = Array.isArray(curRaw.pending_unlink) ? curRaw.pending_unlink : []
+              const mergedPending = [...new Set([...curPending, ...entries.map(e => basename(e.filePath))])]
+              writeClaudeNotifyStatus(pluginDataDir, {
+                version: 1,
+                updated_at: new Date(finishedAt).toISOString(),
+                last_result: {
+                  ok: true,
+                  transport: result.transport,
+                  reason: null,
+                  commit_deferred: 'spool_lock_busy',
+                  duration_ms: result.durationMs ?? 0,
+                  coalesced_count: coalesced.length,
+                  send_count: result.sendCount ?? null,
+                },
+                dropped_count: Number.isSafeInteger(curRaw.dropped_count) ? curRaw.dropped_count : 0,
+                hourly_timestamps: hourlyTimestamps,
+                last_wake_by_target: lastWakeByTarget,
+                last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+                last_absorbed_drops: Array.isArray(curRaw.last_absorbed_drops) ? curRaw.last_absorbed_drops : [],
+                pending_unlink: mergedPending,
+              })
+            }
+            break
+          }
+          if (uninstalledAbort || spoolLockBusy) break
           continue
         }
 
-        const nonRetryable = NON_RETRYABLE_DELIVERY_REASONS.has(result.reason)
+        const nonRetryable = result.indeterminate === true || NON_RETRYABLE_DELIVERY_REASONS.has(result.reason)
         const retryable = nonRetryable ? [] : coalesced.filter(item => item.retry_count < 1)
         const exhausted = nonRetryable ? coalesced : coalesced.filter(item => item.retry_count >= 1)
         const extraDrops = exhausted.reduce((sum, item) => sum + item.entry_count, 0)
@@ -1783,6 +1871,7 @@ export async function drainSpool({
               last_wake_by_target: lastWakeByTarget,
               last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
               last_absorbed_drops: nextAbsorbedDrops,
+              pending_unlink: [],
             })
           })
           break
@@ -1794,6 +1883,7 @@ export async function drainSpool({
             ok: false,
             transport: result.transport,
             reason: result.reason ?? 'delivery_failed',
+            ...(result.indeterminate === true ? { indeterminate: true } : {}),
             uds_fallback_reason: result.uds_fallback_reason ?? null,
             duration_ms: result.durationMs ?? 0,
             coalesced_count: coalesced.length,
@@ -1809,9 +1899,37 @@ export async function drainSpool({
             last_wake_by_target: lastWakeByTarget,
             last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
             last_absorbed_drops: nextAbsorbedDrops,
+            pending_unlink: [],
           })
         })
-        if (!committed || uninstalledAbort || spoolLockBusy) break
+        if (!committed) {
+          if (spoolLockBusy && !uninstalledAbort && result.indeterminate === true) {
+            const curRaw = readClaudeNotifyStatusRaw(pluginDataDir) ?? {}
+            const curPending = Array.isArray(curRaw.pending_unlink) ? curRaw.pending_unlink : []
+            const mergedPending = [...new Set([...curPending, ...entries.map(e => basename(e.filePath))])]
+            writeClaudeNotifyStatus(pluginDataDir, {
+              version: 1,
+              updated_at: new Date(finishedAt).toISOString(),
+              last_result: {
+                ok: false,
+                transport: result.transport,
+                indeterminate: true,
+                reason: result.reason,
+                commit_deferred: 'spool_lock_busy',
+                duration_ms: result.durationMs ?? 0,
+                coalesced_count: coalesced.length,
+              },
+              dropped_count: (Number.isSafeInteger(curRaw.dropped_count) ? curRaw.dropped_count : 0) + extraDrops,
+              hourly_timestamps: hourlyTimestamps,
+              last_wake_by_target: lastWakeByTarget,
+              last_seq_by_room: pruneLastSeqMap(lastSeqByRoom),
+              last_absorbed_drops: Array.isArray(curRaw.last_absorbed_drops) ? curRaw.last_absorbed_drops : [],
+              pending_unlink: mergedPending,
+            })
+          }
+          break
+        }
+        if (uninstalledAbort || spoolLockBusy) break
       }
     } finally {
       releaseDrainLock(lock.lockPath, lock.nonce, lock.dev, lock.ino)

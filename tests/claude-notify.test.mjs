@@ -196,7 +196,8 @@ test('Direct UDS sendViaClaudeSocket requires token, verifies UID & socket type,
     timeoutMs: 80,
   })
   assert.equal(timeoutRes.ok, false)
-  assert.equal(timeoutRes.reason, 'uds_timeout')
+  assert.equal(timeoutRes.indeterminate, true)
+  assert.equal(timeoutRes.reason, 'uds_indeterminate_timeout')
 
   // Unknown non-empty reply before clean close MUST fail closed (uds_unexpected_reply)
   const strangeSock = join(dir, 'strange.sock')
@@ -1287,6 +1288,7 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   mkdirSync(lockPd, { mode: 0o700 })
   writeClaudeNotifyConfig(lockPd, { target: 'alpha', cooldown_ms: 0 })
   enqueueWake({ pluginDataDir: lockPd, roomId: 'r-once', seq: 1, trusted: true })
+  enqueueWake({ pluginDataDir: lockPd, roomId: 'r-backlog', seq: null, trusted: false })
 
   let sendCount = 0
   let heldSpoolLock = null
@@ -1324,6 +1326,20 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   assert.equal(existsSync(claudeNotifyUninstalledPath(lockPd)), false, 'refused uninstall must not leave tombstone')
   assert.equal(existsSync(claudeNotifySpoolDir(lockPd)), true, 'refused uninstall must preserve spool')
   assert.equal(releaseSpoolLock(heldSpoolLock.lockPath, heldSpoolLock.nonce, heldSpoolLock.dev, heldSpoolLock.ino), true)
+
+  // Subsequent drain after releasing spoolLock MUST reconcile pending_unlink and NEVER replay even backlog events
+  const followUpDrain = await drainSpool({
+    pluginDataDir: lockPd,
+    listLiveSessions: () => [{ session_name: 'alpha', session_id: 'sid-a', socket_path: '/tmp/a.sock', token: 'tok' }],
+    sendSocketFn: async () => {
+      sendCount += 1
+      return { ok: true, transport: 'uds', acked: false, durationMs: 1 }
+    },
+  })
+  assert.equal(followUpDrain.reason, 'empty_spool')
+  assert.equal(sendCount, 1, 'subsequent drain must NOT replay already-sent seq or backlog batch')
+  assert.equal(readdirSync(claudeNotifySpoolDir(lockPd)).filter(n => n.endsWith('.json')).length, 0)
+  assert.deepEqual(readClaudeNotifyStatus(lockPd).pending_unlink, [])
 
   // 2. Status-before-drop-unlink crash recovery (idempotent drop absorption)
   const idemDir = makeTempDir(t, 'cn-drop-idem-')
@@ -1377,4 +1393,91 @@ test('spoolLock contention fails closed with zero duplicate sends, and crash rec
   const afterNames = readdirSync(tmpSpool)
   assert.equal(afterNames.some(n => n.endsWith('.tmp')), false, 'abandoned .tmp files must be cleaned under spoolLock')
   assert.equal(afterNames.length <= CLAUDE_NOTIFY_SPOOL_MAX_FILES, true, 'total spool entries must remain bounded <= 64')
+})
+
+test('install refuses while uninstall waits on drainLock, and post-write indeterminate UDS failure skips CLI fallback & retry', async t => {
+  const {
+    runClaudeNotifyInstall,
+    runClaudeNotifySend,
+    runClaudeNotifyUninstall,
+  } = await import('../server/cli/claude-notify-commands.mjs')
+
+  // 1. Install racing an active uninstall waiting on drainLock must refuse without restoring config/hooks
+  const raceDir = makeTempDir(t, 'cn-install-race-')
+  const racePd = join(raceDir, 'pdata')
+  mkdirSync(racePd, { mode: 0o700 })
+  await runCli(['claude-notify', 'install', '--target', 'alpha', '--plugin-data', racePd], {
+    pluginDataDir: racePd,
+    output: new PassThrough(),
+    errorOutput: new PassThrough(),
+    env: process.env,
+  })
+  const dLock = acquireDrainLock(racePd, { nowMs: () => Date.now(), alive: () => true })
+  assert.equal(dLock.acquired, true)
+
+  const uninstallPromise = runClaudeNotifyUninstall(['--plugin-data', racePd], {
+    pluginDataDir: racePd,
+    waitMs: 600,
+    pollMs: 20,
+    alive: () => true,
+  })
+  await waitFor(() => existsSync(claudeNotifyUninstallingPath(racePd)), 'uninstall waiting on drainLock')
+
+  const racingInstall = runClaudeNotifyInstall(['--target', 'beta', '--plugin-data', racePd], {
+    pluginDataDir: racePd,
+    env: process.env,
+    alive: () => true,
+  })
+  assert.equal(racingInstall.status, 'refusal')
+  assert.equal(racingInstall.code, 'uninstall_in_progress')
+  assert.equal(existsSync(join(racePd, NOTIFY_CONFIG_FILENAME)), false, 'raced install must NOT recreate hook')
+
+  assert.equal(releaseDrainLock(dLock.lockPath, dLock.nonce, dLock.dev, dLock.ino), true)
+  const uninstallDone = await uninstallPromise
+  assert.equal(uninstallDone.status, 'ok')
+  assert.equal(existsSync(join(racePd, NOTIFY_CONFIG_FILENAME)), false)
+  assert.equal(existsSync(claudeNotifyUninstalledPath(racePd)), true)
+
+  // 2. Post-write UDS timeout returns indeterminate=true and skips CLI fallback & retry in both drainSpool & send
+  const indDir = makeTempDir(t, 'cn-uds-ind-')
+  const indPd = join(indDir, 'pdata')
+  mkdirSync(indPd, { mode: 0o700 })
+  writeClaudeNotifyConfig(indPd, { target: 'alpha', claude_path: '/fake/claude', cooldown_ms: 0 })
+  const hangSock = join(indDir, 'hang.sock')
+  const openConns = []
+  const hangSrv = createServer(conn => { openConns.push(conn) })
+  await new Promise(r => hangSrv.listen(hangSock, r))
+  t.after(async () => {
+    for (const c of openConns) c.destroy()
+    await new Promise(r => hangSrv.close(r))
+  })
+  const liveMatch = [{ session_name: 'alpha', session_id: 'sid-alpha', socket_path: hangSock, token: 'tok-x' }]
+
+  enqueueWake({ pluginDataDir: indPd, roomId: 'r-ind', seq: 1, trusted: true })
+  let drainCliCalls = 0
+  let drainRetryScheduled = false
+  const indDrain = await drainSpool({
+    pluginDataDir: indPd,
+    listLiveSessions: () => liveMatch,
+    sendSocketFn: opts => sendViaClaudeSocket({ ...opts, timeoutMs: 80 }),
+    sendCliFn: async () => { drainCliCalls += 1; return { ok: true } },
+    scheduleDelayedDrainFn: () => { drainRetryScheduled = true },
+  })
+  assert.equal(indDrain.ok, false)
+  assert.equal(indDrain.indeterminate, true)
+  assert.equal(indDrain.reason, 'uds_indeterminate_timeout')
+  assert.equal(drainCliCalls, 0, 'drainSpool must NOT fall back to claude -p after indeterminate UDS write')
+  assert.equal(drainRetryScheduled, false, 'drainSpool must NOT retry indeterminate UDS write')
+
+  let sendCliCalls = 0
+  const indSend = await runClaudeNotifySend(['--target', 'alpha', '--plugin-data', indPd], {
+    pluginDataDir: indPd,
+    env: { CLAUDE_BIN: '/fake/claude' },
+    listLiveSessions: () => liveMatch,
+    sendSocketFn: opts => sendViaClaudeSocket({ ...opts, timeoutMs: 80 }),
+    sendCliFn: async () => { sendCliCalls += 1; return { ok: true } },
+  })
+  assert.equal(indSend.status, 'refusal')
+  assert.equal(indSend.code, 'uds_indeterminate_timeout')
+  assert.equal(sendCliCalls, 0, 'claude-notify send must NOT fall back to claude -p after indeterminate UDS write')
 })
