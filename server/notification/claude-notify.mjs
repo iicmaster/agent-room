@@ -141,6 +141,18 @@ export function formatWakeMessage(events, { target = null } = {}) {
 
 // --- Direct UDS fast-path ----------------------------------------------------
 
+function isStructuredSocketRejection(doc) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
+  if (['error', 'rejected', 'unauthorized', 'invalid_auth'].includes(doc.type)) return true
+  if (doc.error === true || (typeof doc.error === 'string' && doc.error.length > 0)) return true
+  if (doc.rejected === true || doc.unauthorized === true) return true
+  return doc.ok === false && typeof doc.code === 'string' && doc.code.length > 0
+}
+
+function isStructuredSocketAck(doc) {
+  return Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && (doc.ok === true || doc.accepted === true))
+}
+
 /**
  * Send a wake message directly to a live Claude Code session's Unix domain
  * socket (`CLAUDE_CODE_MESSAGING_SOCKET`). Requires valid token, verifies
@@ -212,7 +224,7 @@ export async function sendViaClaudeSocket({
     let timer = null
     let writeStarted = false
     let written = false
-    let peerRejected = false
+    let replyOverflow = false
     let replyBuf = ''
 
     const finish = result => {
@@ -224,7 +236,7 @@ export async function sendViaClaudeSocket({
     }
 
     timer = setTimeout(() => {
-      if (writeStarted && !peerRejected) {
+      if (writeStarted) {
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_timeout' })
       } else {
         finish({ ok: false, transport: 'uds', reason: 'uds_timeout' })
@@ -239,46 +251,21 @@ export async function sendViaClaudeSocket({
       return
     }
     socket.on('error', error => {
-      if (writeStarted && !peerRejected) {
+      if (writeStarted) {
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_error' })
       } else {
         finish({ ok: false, transport: 'uds', reason: error?.code ?? 'socket_error' })
       }
     })
-function isStructuredSocketRejection(doc) {
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false
-  if (['error', 'rejected', 'unauthorized', 'invalid_auth'].includes(doc.type)) return true
-  if (doc.error === true || (typeof doc.error === 'string' && doc.error.length > 0)) return true
-  if (doc.rejected === true || doc.unauthorized === true) return true
-  return doc.ok === false && typeof doc.code === 'string' && doc.code.length > 0
-}
-
-function isStructuredSocketAck(doc) {
-  return Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && (doc.ok === true || doc.accepted === true))
-}
-
-    let lineBuf = ''
     socket.on('data', chunk => {
       const text = chunk.toString('utf8')
-      if (replyBuf.length < 4096) replyBuf += text
-      if (lineBuf.length < 4096) lineBuf += text
-      const lines = lineBuf.split('\n')
-      lineBuf = lines.pop() ?? ''
-      for (const raw of lines) {
-        const trimmedLine = raw.trim()
-        if (!trimmedLine.startsWith('{')) continue
-        try {
-          const parsed = JSON.parse(trimmedLine)
-          if (isStructuredSocketRejection(parsed)) {
-            peerRejected = true
-            finish({ ok: false, transport: 'uds', reason: 'uds_peer_rejected' })
-            return
-          }
-        } catch { /* evaluate truncated/non-JSON frame on close */ }
+      if (replyBuf.length + text.length <= 4096) {
+        replyBuf += text
+      } else {
+        replyOverflow = true
       }
     })
     socket.on('close', hadError => {
-      if (peerRejected) return
       if (!written) {
         if (writeStarted) {
           finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_close' })
@@ -291,39 +278,43 @@ function isStructuredSocketAck(doc) {
         finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_indeterminate_close' })
         return
       }
+      if (replyOverflow) {
+        finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
+        return
+      }
       const trimmed = replyBuf.trim()
       if (trimmed.length === 0) {
         finish({ ok: true, transport: 'uds', acked: false })
         return
       }
+      // Classify the COMPLETE reply before deciding: only a pure unambiguous
+      // rejection may fall back; mixed/contradictory/unknown replies stay indeterminate.
       const replyLines = trimmed.split('\n').map(l => l.trim()).filter(Boolean)
-      let allJson = true
+      let hasRej = false
       let hasAck = false
+      let hasOther = false
       for (const line of replyLines) {
         let parsed = null
         try {
           parsed = JSON.parse(line)
         } catch {
-          allJson = false
-          break
+          hasOther = true
+          continue
         }
-        if (isStructuredSocketRejection(parsed)) {
-          finish({ ok: false, transport: 'uds', reason: 'uds_peer_rejected' })
-          return
-        }
-        if (isStructuredSocketAck(parsed)) {
-          hasAck = true
-        } else {
-          allJson = false
-          break
-        }
+        const rej = isStructuredSocketRejection(parsed)
+        const ack = isStructuredSocketAck(parsed)
+        if (rej) hasRej = true
+        if (ack) hasAck = true
+        if (!rej && !ack) hasOther = true
       }
-      if (allJson && hasAck) {
+      if (hasAck && !hasRej && !hasOther) {
         finish({ ok: true, transport: 'uds', acked: true })
         return
       }
-      // Every other non-empty post-write reply (unrecognized JSON or prose) is
-      // indeterminate: skip CLI fallback and retry to prevent duplicate wakes.
+      if (hasRej && !hasAck && !hasOther) {
+        finish({ ok: false, transport: 'uds', reason: 'uds_peer_rejected' })
+        return
+      }
       finish({ ok: false, transport: 'uds', indeterminate: true, reason: 'uds_unexpected_reply' })
     })
     socket.on('connect', () => {
